@@ -30,6 +30,8 @@ import android.net.Uri;
 import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
+import android.net.wifi.p2p.WifiP2pManager;
+import android.net.wifi.p2p.WifiP2pGroup;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
@@ -114,8 +116,11 @@ public class MainActivity extends Activity implements LocationListener {
     private BroadcastReceiver externalPowerReceiver;
     private BluetoothAdapter bluetoothAdapter;
     private WifiManager wifiManager;
-    private static final String AP_SSID = "Central Fusion";
-    private static final String AP_MODE = "airplay_test";
+    private WifiP2pManager p2pManager;
+    private WifiP2pManager.Channel p2pChannel;
+    private String p2pSsid = "", p2pKey = "";
+    private boolean p2pStopping;
+    private static final String AP_MODE = "airplay_direct_test";
     private boolean apPending, apOwned;
     private int apGeneration;
     private String apStatus = "Desativado";
@@ -1093,103 +1098,138 @@ public class MainActivity extends Activity implements LocationListener {
         return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(AP_MODE, false);
     }
 
-    private String localApKey() {
-        android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String key = p.getString("airplay_key", null);
-        if (key == null) {
-            key = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-            p.edit().putString("airplay_key", key).apply();
-        }
-        return key;
-    }
-
-    private int localApState() {
-        try {
-            int n = ((Number) wifiManager.getClass().getMethod("getWifiApState").invoke(wifiManager)).intValue();
-            return n >= 10 ? n - 10 : n;
-        } catch (Exception e) { return -1; }
-    }
-
-    private boolean ourAp() {
-        try {
-            WifiConfiguration c = (WifiConfiguration) wifiManager.getClass().getMethod("getWifiApConfiguration").invoke(wifiManager);
-            return c != null && AP_SSID.equals(cleanSsid(c.SSID));
-        } catch (Exception e) { return false; }
-    }
-
-    private boolean switchAp(WifiConfiguration c, boolean on) {
-        try {
-            Object r = wifiManager.getClass().getMethod("setWifiApEnabled", WifiConfiguration.class, boolean.class).invoke(wifiManager, c, on);
-            return !(r instanceof Boolean) || (Boolean) r;
-        } catch (Exception e) {
-            android.util.Log.w("CentralFusion", "SoftAP request failed", e);
-            return false;
-        }
-    }
-
+    // Wi-Fi Direct group owner uses public Android APIs available since API 14.
+    // The Android framework assigns the SSID and WPA passphrase.
     private void startLocalAp() {
-        if (!localApMode() || !driveSessionActive || parkingMode || wifiManager == null || apPending) return;
-        int state = localApState();
-        if (state == 3 && ourAp()) { apOwned = true; apStatus = "Rede ativa"; return; }
-        if (state != 1 && state != 4) {
-            apStatus = "Hotspot indisponível ou ocupado";
-            return;
+        if (!localApMode() || !driveSessionActive || parkingMode || wifiManager == null ||
+                apPending || apOwned || p2pStopping) return;
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) {
+            failLocalAp("Wi-Fi Direct indisponível"); return;
         }
         apPending = true;
-        apStatus = "Criando rede";
+        apStatus = "Preparando Wi-Fi Direct";
+        p2pSsid = ""; p2pKey = "";
         final int generation = ++apGeneration;
-        final WifiConfiguration c = new WifiConfiguration();
-        c.SSID = AP_SSID;
-        c.preSharedKey = localApKey();
-        c.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK);
-        c.allowedAuthAlgorithms.set(WifiConfiguration.AuthAlgorithm.OPEN);
-        try { wifiManager.setWifiEnabled(false); } catch (Exception ignored) { }
-        requestLocalAp(c, generation, 0);
+        try {
+            p2pManager = (WifiP2pManager) getSystemService(Context.WIFI_P2P_SERVICE);
+            if (p2pManager == null) { failLocalAp("Serviço Wi-Fi Direct ausente"); return; }
+            if (p2pChannel == null) {
+                p2pChannel = p2pManager.initialize(this, getMainLooper(), null);
+            }
+            if (p2pChannel == null) { failLocalAp("Canal Wi-Fi Direct indisponível"); return; }
+            if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
+            waitForDirectWifi(generation, 0);
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (directRequested(generation)) failLocalAp("Tempo limite Wi-Fi Direct");
+                }
+            }, 30000);
+        } catch (Exception e) { failLocalAp("Erro Wi-Fi Direct: " + e.getClass().getSimpleName()); }
     }
 
-    private void requestLocalAp(final WifiConfiguration c, final int generation, final int attempt) {
-        if (generation != apGeneration || parkingMode || !localApMode() || !driveSessionActive) return;
-        if (wifiManager.getWifiState() != WifiManager.WIFI_STATE_DISABLED) {
-            if (attempt >= 15) { failLocalAp("Wi-Fi não desligou"); return; }
+    private boolean directRequested(int generation) {
+        return generation == apGeneration && apPending && localApMode() && driveSessionActive && !parkingMode;
+    }
+
+    private void waitForDirectWifi(final int generation, final int attempt) {
+        if (!directRequested(generation)) return;
+        if (!wifiManager.isWifiEnabled()) {
+            if (attempt >= 20) { failLocalAp("Wi-Fi não ativou"); return; }
             handler.postDelayed(new Runnable() {
-                @Override public void run() { requestLocalAp(c, generation, attempt + 1); }
-            }, 300);
+                @Override public void run() { waitForDirectWifi(generation, attempt + 1); }
+            }, 500);
             return;
         }
-        if (!switchAp(c, true)) { failLocalAp("Firmware recusou hotspot"); return; }
-        apOwned = true;
-        checkLocalAp(generation, 0);
+        try {
+            p2pManager.requestGroupInfo(p2pChannel, new WifiP2pManager.GroupInfoListener() {
+                @Override public void onGroupInfoAvailable(WifiP2pGroup group) {
+                    if (!directRequested(generation)) return;
+                    if (group != null) { failLocalAp("Já existe um grupo Wi-Fi Direct. Encerre-o nas configurações."); return; }
+                    // Avoid the ordinary saved-network reconnect while creating the group.
+                    try { wifiManager.disconnect(); } catch (Exception ignored) { }
+                    createDirectGroup(generation);
+                }
+            });
+        } catch (Exception e) { failLocalAp("Consulta Wi-Fi Direct falhou"); }
     }
 
-    private void checkLocalAp(final int generation, final int attempt) {
-        handler.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (generation != apGeneration) return;
-                if (localApState() == 3 && ourAp()) {
-                    apPending = false;
-                    apStatus = "Rede ativa";
-                    Toast.makeText(MainActivity.this, "Rede Central Fusion ativa", Toast.LENGTH_LONG).show();
-                    if (dashboard != null) dashboard.invalidate();
-                } else if (attempt >= 18 || localApState() == 4) {
-                    failLocalAp("Hotspot não confirmado");
-                } else checkLocalAp(generation, attempt + 1);
-            }
-        }, 500);
+    private void createDirectGroup(final int generation) {
+        if (!directRequested(generation)) return;
+        apStatus = "Criando grupo Wi-Fi Direct";
+        try {
+            p2pManager.createGroup(p2pChannel, new WifiP2pManager.ActionListener() {
+                @Override public void onSuccess() {
+                    if (!directRequested(generation)) {
+                        // Creation may complete after parking or user cancellation.
+                        if (!apPending && !apOwned) removeDirectGroup();
+                        return;
+                    }
+                    apOwned = true;
+                    readDirectGroup(generation, 0);
+                }
+                @Override public void onFailure(int reason) {
+                    if (directRequested(generation)) failLocalAp("Wi-Fi Direct recusado (" + reason + ")");
+                }
+            });
+        } catch (Exception e) { failLocalAp("Criação do grupo falhou"); }
+    }
+
+    private void readDirectGroup(final int generation, final int attempt) {
+        if (!directRequested(generation)) return;
+        try {
+            p2pManager.requestGroupInfo(p2pChannel, new WifiP2pManager.GroupInfoListener() {
+                @Override public void onGroupInfoAvailable(WifiP2pGroup group) {
+                    if (!directRequested(generation)) return;
+                    if (group != null && group.isGroupOwner() && group.getNetworkName() != null &&
+                            group.getPassphrase() != null && group.getPassphrase().length() >= 8) {
+                        p2pSsid = group.getNetworkName();
+                        p2pKey = group.getPassphrase();
+                        apPending = false;
+                        apStatus = "Rede Wi-Fi Direct ativa";
+                        Toast.makeText(MainActivity.this, "Rede pronta. Abra Spotify para ver a senha.", Toast.LENGTH_LONG).show();
+                        if (dashboard != null) dashboard.invalidate();
+                    } else if (attempt >= 24) {
+                        failLocalAp("Grupo sem nome ou senha");
+                    } else {
+                        handler.postDelayed(new Runnable() {
+                            @Override public void run() { readDirectGroup(generation, attempt + 1); }
+                        }, 500);
+                    }
+                }
+            });
+        } catch (Exception e) { failLocalAp("Não foi possível ler o grupo"); }
+    }
+
+    private void removeDirectGroup() {
+        if (p2pManager == null || p2pChannel == null || p2pStopping) return;
+        p2pStopping = true;
+        try {
+            p2pManager.removeGroup(p2pChannel, new WifiP2pManager.ActionListener() {
+                @Override public void onSuccess() {
+                    p2pStopping = false;
+                    if (!parkingMode && !localApMode()) restoreNormalWifi();
+                }
+                @Override public void onFailure(int reason) {
+                    p2pStopping = false;
+                    if (!parkingMode && !localApMode()) restoreNormalWifi();
+                }
+            });
+        } catch (Exception e) { p2pStopping = false; }
     }
 
     private void stopLocalAp() {
         ++apGeneration;
         apPending = false;
-        if (wifiManager != null && (apOwned || ((localApState() == 2 || localApState() == 3) && ourAp()))) {
-            if (switchAp(null, false)) apOwned = false;
-        }
+        if (apOwned) removeDirectGroup();
+        apOwned = false;
+        p2pSsid = ""; p2pKey = "";
         apStatus = "Rede desligada";
     }
 
     private void restoreNormalWifi() {
         handler.postDelayed(new Runnable() {
             @Override public void run() {
-                if (!parkingMode && !localApMode()) ensureSavedWifiConnection();
+                if (!parkingMode && !localApMode() && !p2pStopping) ensureSavedWifiConnection();
             }
         }, 2000);
     }
@@ -1204,11 +1244,12 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void showSpotifyIPhoneSyncDialog() {
         final boolean enabled = localApMode();
-        new AlertDialog.Builder(this).setTitle("Música • AirPlay experimental")
-            .setMessage("Rede: " + AP_SSID + "\nSenha: " + localApKey() + "\nEstado: " + apStatus +
-                "\n\nAtive o teste com SYNC conectado. O tablet cria uma rede local sem internet. " +
-                "Instale e abra um receptor AirPlay à parte. Conecte o iPhone à rede e selecione o receptor como saída de áudio. " +
-                "O Wi-Fi comum fica indisponível no modo teste. A rede desliga no estacionamento.")
+        new AlertDialog.Builder(this).setTitle("Música • Wi-Fi Direct experimental")
+            .setMessage("Rede: " + (p2pSsid.isEmpty() ? "Aguardando grupo DIRECT-" : p2pSsid) +
+                "\nSenha: " + (p2pKey.isEmpty() ? "Aguardando grupo" : p2pKey) + "\nEstado: " + apStatus +
+                "\n\nAtive com SYNC conectado. Aguarde e abra novamente esta janela para ver o nome e a senha reais. " +
+                "No iPhone, entre em Ajustes > Wi-Fi e conecte à rede indicada. Abra o receptor AirPlay no tablet. " +
+                "Não há internet própria nesta rede. O grupo desliga no estacionamento.")
             .setPositiveButton(enabled ? "DESATIVAR" : "ATIVAR TESTE", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int which) {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(AP_MODE, !enabled).apply();
@@ -1491,7 +1532,7 @@ public class MainActivity extends Activity implements LocationListener {
     private void ensureSavedWifiConnection() {
         if (wifiManager == null || parkingMode) return;
         if (localApMode() && driveSessionActive) { startLocalAp(); return; }
-        if (apOwned || apPending) return;
+        if (apOwned || apPending || p2pStopping) return;
         try {
             if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
         } catch (Exception ignored) { }
@@ -1532,7 +1573,7 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private String currentWifiLabel() {
-        if (localApMode() && driveSessionActive && !parkingMode) return apPending ? "AirPlay iniciando" : apOwned ? "AirPlay Wi-Fi" : "AirPlay teste";
+        if (localApMode() && driveSessionActive && !parkingMode) return apPending ? "AirPlay iniciando" : apOwned ? "Wi-Fi Direct" : "AirPlay teste";
         if (wifiManager == null) return "Buscar rede";
         try {
             if (!wifiManager.isWifiEnabled()) return "Wi-Fi desligado";
