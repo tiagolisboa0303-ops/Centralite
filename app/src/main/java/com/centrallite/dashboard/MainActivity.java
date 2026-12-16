@@ -114,6 +114,11 @@ public class MainActivity extends Activity implements LocationListener {
     private BroadcastReceiver externalPowerReceiver;
     private BluetoothAdapter bluetoothAdapter;
     private WifiManager wifiManager;
+    private static final String AP_SSID = "Central Fusion";
+    private static final String AP_MODE = "airplay_test";
+    private boolean apPending, apOwned;
+    private int apGeneration;
+    private String apStatus = "Desativado";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService rootPowerExecutor = Executors.newSingleThreadExecutor();
     private final Object rootShellLock = new Object();
@@ -503,6 +508,7 @@ public class MainActivity extends Activity implements LocationListener {
         if (locationManager != null) {
             try { locationManager.removeUpdates(this); } catch (Exception ignored) { }
         }
+        stopLocalAp();
         handler.removeCallbacksAndMessages(null);
         if (dashboard != null) dashboard.stopAnimations();
         if (carMotion != null) carMotion.stopAnimations();
@@ -551,6 +557,7 @@ public class MainActivity extends Activity implements LocationListener {
     private void enterParkingMode() {
         if (parkingMode) return;
         parkingMode = true;
+        stopLocalAp();
 
         // Cut charging only after a confirmed end of a driving session.
         // If the app simply starts without SYNC (for example on a wall charger),
@@ -1082,36 +1089,142 @@ public class MainActivity extends Activity implements LocationListener {
         }
     }
 
-    private void showSpotifyIPhoneSyncDialog() {
-        final boolean syncConnected = isSyncAudioConnected();
+    private boolean localApMode() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(AP_MODE, false);
+    }
 
-        String message;
-        if (syncConnected) {
-            message = "Central Lite está conectada ao Ford SYNC. Para o Spotify atualizado, " +
-                    "use o iPhone: abra o Spotify no iPhone e selecione o Ford SYNC como áudio Bluetooth. " +
-                    "Se o SYNC aceitar somente um dispositivo de áudio por vez, ele pode alternar entre o tablet e o iPhone.";
-        } else {
-            message = "Use o Spotify atualizado no iPhone e conecte o iPhone ao Ford SYNC por Bluetooth. " +
-                    "A Central Lite continua usando o tablet para painel, Wi‑Fi e GPS. " +
-                    "A automação do iPhone pode abrir o Spotify quando o SYNC conectar.";
+    private String localApKey() {
+        android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String key = p.getString("airplay_key", null);
+        if (key == null) {
+            key = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            p.edit().putString("airplay_key", key).apply();
         }
+        return key;
+    }
 
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle("Spotify • iPhone + SYNC")
-                .setMessage(message)
-                .setPositiveButton(syncConnected ? "OK" : "CONECTAR SYNC", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        if (!syncConnected) autoConnectSync(true);
+    private int localApState() {
+        try {
+            int n = ((Number) wifiManager.getClass().getMethod("getWifiApState").invoke(wifiManager)).intValue();
+            return n >= 10 ? n - 10 : n;
+        } catch (Exception e) { return -1; }
+    }
+
+    private boolean ourAp() {
+        try {
+            WifiConfiguration c = (WifiConfiguration) wifiManager.getClass().getMethod("getWifiApConfiguration").invoke(wifiManager);
+            return c != null && AP_SSID.equals(cleanSsid(c.SSID));
+        } catch (Exception e) { return false; }
+    }
+
+    private boolean switchAp(WifiConfiguration c, boolean on) {
+        try {
+            Object r = wifiManager.getClass().getMethod("setWifiApEnabled", WifiConfiguration.class, boolean.class).invoke(wifiManager, c, on);
+            return !(r instanceof Boolean) || (Boolean) r;
+        } catch (Exception e) {
+            android.util.Log.w("CentralFusion", "SoftAP request failed", e);
+            return false;
+        }
+    }
+
+    private void startLocalAp() {
+        if (!localApMode() || !driveSessionActive || parkingMode || wifiManager == null || apPending) return;
+        int state = localApState();
+        if (state == 3 && ourAp()) { apOwned = true; apStatus = "Rede ativa"; return; }
+        if (state != 1 && state != 4) {
+            apStatus = "Hotspot indisponível ou ocupado";
+            return;
+        }
+        apPending = true;
+        apStatus = "Criando rede";
+        final int generation = ++apGeneration;
+        final WifiConfiguration c = new WifiConfiguration();
+        c.SSID = AP_SSID;
+        c.preSharedKey = localApKey();
+        c.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK);
+        c.allowedAuthAlgorithms.set(WifiConfiguration.AuthAlgorithm.OPEN);
+        try { wifiManager.setWifiEnabled(false); } catch (Exception ignored) { }
+        requestLocalAp(c, generation, 0);
+    }
+
+    private void requestLocalAp(final WifiConfiguration c, final int generation, final int attempt) {
+        if (generation != apGeneration || parkingMode || !localApMode() || !driveSessionActive) return;
+        if (wifiManager.getWifiState() != WifiManager.WIFI_STATE_DISABLED) {
+            if (attempt >= 15) { failLocalAp("Wi-Fi não desligou"); return; }
+            handler.postDelayed(new Runnable() {
+                @Override public void run() { requestLocalAp(c, generation, attempt + 1); }
+            }, 300);
+            return;
+        }
+        if (!switchAp(c, true)) { failLocalAp("Firmware recusou hotspot"); return; }
+        apOwned = true;
+        checkLocalAp(generation, 0);
+    }
+
+    private void checkLocalAp(final int generation, final int attempt) {
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (generation != apGeneration) return;
+                if (localApState() == 3 && ourAp()) {
+                    apPending = false;
+                    apStatus = "Rede ativa";
+                    Toast.makeText(MainActivity.this, "Rede Central Fusion ativa", Toast.LENGTH_LONG).show();
+                    if (dashboard != null) dashboard.invalidate();
+                } else if (attempt >= 18 || localApState() == 4) {
+                    failLocalAp("Hotspot não confirmado");
+                } else checkLocalAp(generation, attempt + 1);
+            }
+        }, 500);
+    }
+
+    private void stopLocalAp() {
+        ++apGeneration;
+        apPending = false;
+        if (wifiManager != null && (apOwned || ((localApState() == 2 || localApState() == 3) && ourAp()))) {
+            if (switchAp(null, false)) apOwned = false;
+        }
+        apStatus = "Rede desligada";
+    }
+
+    private void restoreNormalWifi() {
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!parkingMode && !localApMode()) ensureSavedWifiConnection();
+            }
+        }, 2000);
+    }
+
+    private void failLocalAp(String reason) {
+        stopLocalAp();
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(AP_MODE, false).apply();
+        apStatus = reason;
+        Toast.makeText(this, reason + ". Tentando restaurar Wi-Fi.", Toast.LENGTH_LONG).show();
+        restoreNormalWifi();
+    }
+
+    private void showSpotifyIPhoneSyncDialog() {
+        final boolean enabled = localApMode();
+        new AlertDialog.Builder(this).setTitle("Música • AirPlay experimental")
+            .setMessage("Rede: " + AP_SSID + "\nSenha: " + localApKey() + "\nEstado: " + apStatus +
+                "\n\nAtive o teste com SYNC conectado. O tablet cria uma rede local sem internet. " +
+                "Instale e abra um receptor AirPlay à parte. Conecte o iPhone à rede e selecione o receptor como saída de áudio. " +
+                "O Wi-Fi comum fica indisponível no modo teste. A rede desliga no estacionamento.")
+            .setPositiveButton(enabled ? "DESATIVAR" : "ATIVAR TESTE", new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface d, int which) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(AP_MODE, !enabled).apply();
+                    if (enabled) { stopLocalAp(); restoreNormalWifi(); }
+                    else {
+                        startLocalAp();
+                        if (!driveSessionActive || parkingMode) Toast.makeText(MainActivity.this, "Aguardando SYNC", Toast.LENGTH_LONG).show();
                     }
-                })
-                .setNeutralButton("BLUETOOTH", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        try { startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); }
-                        catch (Exception ignored) { }
-                    }
-                })
-                .setNegativeButton("FECHAR", null);
-        builder.show();
+                    if (dashboard != null) dashboard.invalidate();
+                }
+            })
+            .setNeutralButton("APLICATIVOS", new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface d, int which) {
+                    startActivity(new Intent(MainActivity.this, AppsActivity.class));
+                }
+            }).setNegativeButton("FECHAR", null).show();
     }
 
     private void launchPackage(String pkg, String fallbackUri) {
@@ -1376,7 +1489,9 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private void ensureSavedWifiConnection() {
-        if (wifiManager == null) return;
+        if (wifiManager == null || parkingMode) return;
+        if (localApMode() && driveSessionActive) { startLocalAp(); return; }
+        if (apOwned || apPending) return;
         try {
             if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
         } catch (Exception ignored) { }
@@ -1385,6 +1500,7 @@ public class MainActivity extends Activity implements LocationListener {
         // We simply enable Wi-Fi, scan and ask the framework to reconnect to the best saved network.
         handler.postDelayed(new Runnable() {
             @Override public void run() {
+                if (parkingMode || apOwned || apPending || (localApMode() && driveSessionActive)) return;
                 try {
                     wifiManager.startScan();
                     wifiManager.reconnect();
@@ -1393,6 +1509,7 @@ public class MainActivity extends Activity implements LocationListener {
         }, 900);
         handler.postDelayed(new Runnable() {
             @Override public void run() {
+                if (parkingMode || apOwned || apPending || (localApMode() && driveSessionActive)) return;
                 try { wifiManager.reconnect(); } catch (Exception ignored) { }
                 if (dashboard != null) dashboard.invalidate();
             }
@@ -1400,6 +1517,7 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private void openWifiNetworks() {
+        if (localApMode() || apOwned || apPending) { showSpotifyIPhoneSyncDialog(); return; }
         try {
             if (wifiManager != null) {
                 if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
@@ -1414,6 +1532,7 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private String currentWifiLabel() {
+        if (localApMode() && driveSessionActive && !parkingMode) return apPending ? "AirPlay iniciando" : apOwned ? "AirPlay Wi-Fi" : "AirPlay teste";
         if (wifiManager == null) return "Buscar rede";
         try {
             if (!wifiManager.isWifiEnabled()) return "Wi-Fi desligado";
