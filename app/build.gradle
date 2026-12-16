@@ -15,8 +15,8 @@ android {
         applicationId "com.centrallite.dashboard"
         minSdk 21
         targetSdk 28
-        versionCode 28
-        versionName "1.10.3-airplay-test"
+        versionCode 29
+        versionName "1.10.4-wifi-direct-test"
     }
 }
 
