@@ -122,12 +122,16 @@ public class MainActivity extends Activity implements LocationListener {
     private boolean p2pStopping;
     private static final String AP_MODE = "airplay_direct_test";
     private static final String AIR_RECEIVER_PACKAGE = "com.softmedia.receiver.lite";
+    private static final String FREE_RECEIVER_PACKAGE = "dev.imirror.receiver";
+    private static final String PREF_AIR_RECEIVER = "airplay_receiver_package";
     private static final int MAX_DIRECT_RETRIES = 3;
     private boolean apPending, apOwned, apRetryScheduled, apRetryBlocked;
     private int apRetryCount;
     private volatile int apGeneration;
     private String apStatus = "Desativado";
     private String receiverStatus = "Aguardando Wi-Fi Direct";
+    private volatile int receiverRestartTicket;
+    private String receiverLaunchedPackage;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService rootPowerExecutor = Executors.newSingleThreadExecutor();
     private final Object rootShellLock = new Object();
@@ -1239,6 +1243,7 @@ public class MainActivity extends Activity implements LocationListener {
         p2pSsid = ""; p2pKey = "";
         apStatus = "Rede desligada";
         receiverStatus = "Aguardando Wi-Fi Direct";
+        stopSessionReceiver();
     }
 
     private void restoreNormalWifi() {
@@ -1296,36 +1301,70 @@ public class MainActivity extends Activity implements LocationListener {
                 driveSessionActive && !parkingMode;
     }
 
-    // AirReceiver may bind to the old interface before Wi-Fi Direct has finished
-    // creating the new network. Restart only the dedicated receiver once per
-    // successful group creation, never on every Activity resume.
+    private Intent receiverLaunchIntent(String pkg) {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (launch == null) launch = getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
+            return launch;
+        } catch (Exception ignored) { return null; }
+    }
+
+    private String selectedReceiverPackage() {
+        String saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_AIR_RECEIVER, "");
+        // Never silently override an explicit choice.
+        if (FREE_RECEIVER_PACKAGE.equals(saved) || AIR_RECEIVER_PACKAGE.equals(saved)) return saved;
+        return receiverLaunchIntent(FREE_RECEIVER_PACKAGE) != null
+                ? FREE_RECEIVER_PACKAGE : AIR_RECEIVER_PACKAGE;
+    }
+
+    private String receiverName(String pkg) {
+        return FREE_RECEIVER_PACKAGE.equals(pkg) ? "iMirror (livre)" : "AirReceiverLite (teste)";
+    }
+
+    private boolean restartStillWanted(int generation, int ticket) {
+        return receiverNetworkReady(generation) && ticket == receiverRestartTicket;
+    }
+
+    // Restart the chosen separate receiver only after a confirmed Wi-Fi Direct group.
     private void scheduleReceiverRestart(final int generation) {
+        final int ticket = ++receiverRestartTicket;
+        final String pkg = selectedReceiverPackage();
+        final String other = FREE_RECEIVER_PACKAGE.equals(pkg) ? AIR_RECEIVER_PACKAGE : FREE_RECEIVER_PACKAGE;
         handler.postDelayed(new Runnable() {
             @Override public void run() {
-                if (!receiverNetworkReady(generation)) return;
-                final Intent launch = getPackageManager().getLaunchIntentForPackage(AIR_RECEIVER_PACKAGE);
+                if (!restartStillWanted(generation, ticket)) return;
+                final Intent launch = receiverLaunchIntent(pkg);
                 if (launch == null) {
-                    receiverStatus = "AirReceiverLite não encontrado";
+                    receiverStatus = receiverName(pkg) + " não instalado";
                     Toast.makeText(MainActivity.this, receiverStatus, Toast.LENGTH_LONG).show();
                     return;
                 }
-                receiverStatus = "Reiniciando receptor AirPlay";
+                final boolean otherInstalled = receiverLaunchIntent(other) != null;
+                receiverStatus = "Reiniciando " + receiverName(pkg);
                 try {
                     rootPowerExecutor.execute(new Runnable() {
                         @Override public void run() {
-                            if (generation != apGeneration) return;
-                            RootCommandResult result = runRootCommand("am force-stop " + AIR_RECEIVER_PACKAGE);
-                            final boolean stopped = result.success;
+                            if (generation != apGeneration || ticket != receiverRestartTicket) return;
+                            // Both receivers can claim the same discovery and streaming ports.
+                            final boolean otherStopped = !otherInstalled ||
+                                    runRootCommand("am force-stop " + other).success;
+                            if (generation != apGeneration || ticket != receiverRestartTicket) return;
+                            final boolean stopped = runRootCommand("am force-stop " + pkg).success;
                             handler.postDelayed(new Runnable() {
                                 @Override public void run() {
-                                    if (!receiverNetworkReady(generation)) return;
+                                    if (!restartStillWanted(generation, ticket)) return;
                                     try {
                                         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                                         startActivity(launch);
-                                        receiverStatus = stopped ? "Receptor reiniciado • aguardando iPhone" :
-                                                "Receptor aberto • reinício não confirmado";
+                                        receiverLaunchedPackage = pkg;
+                                        receiverStatus = stopped && otherStopped
+                                                ? receiverName(pkg) + " aberto • aguardando iPhone"
+                                                : receiverName(pkg) + " aberto • verifique o outro receptor";
+                                        if (!otherStopped) {
+                                            Toast.makeText(MainActivity.this, "Feche o outro receptor AirPlay para evitar conflitos.", Toast.LENGTH_LONG).show();
+                                        }
                                     } catch (Exception e) {
-                                        receiverStatus = "Abra o AirReceiverLite manualmente";
+                                        receiverStatus = "Abra " + receiverName(pkg) + " manualmente";
                                         Toast.makeText(MainActivity.this, receiverStatus, Toast.LENGTH_LONG).show();
                                     }
                                     if (dashboard != null) dashboard.invalidate();
@@ -1334,21 +1373,70 @@ public class MainActivity extends Activity implements LocationListener {
                         }
                     });
                 } catch (Exception e) {
-                    receiverStatus = "Abra o AirReceiverLite manualmente";
+                    receiverStatus = "Abra " + receiverName(pkg) + " manualmente";
                 }
             }
         }, 2500);
     }
 
-    private void openAirReceiver() {
+    // Stop only a receiver launched by Central Fusion when the network ends.
+    private void stopSessionReceiver() {
+        ++receiverRestartTicket;
+        final String pkg = receiverLaunchedPackage;
+        receiverLaunchedPackage = null;
+        if (!FREE_RECEIVER_PACKAGE.equals(pkg) && !AIR_RECEIVER_PACKAGE.equals(pkg)) return;
         try {
-            Intent launch = getPackageManager().getLaunchIntentForPackage(AIR_RECEIVER_PACKAGE);
+            rootPowerExecutor.execute(new Runnable() {
+                @Override public void run() { runRootCommand("am force-stop " + pkg); }
+            });
+        } catch (Exception ignored) { }
+    }
+
+    private void openSelectedReceiver() {
+        String pkg = selectedReceiverPackage();
+        try {
+            Intent launch = receiverLaunchIntent(pkg);
             if (launch != null) {
                 startActivity(launch);
+                if (receiverNetworkReady(apGeneration)) receiverLaunchedPackage = pkg;
                 return;
             }
         } catch (Exception ignored) { }
-        Toast.makeText(this, "Abra ou instale o AirReceiverLite em Aplicativos.", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "Instale " + receiverName(pkg) + " primeiro.", Toast.LENGTH_LONG).show();
+    }
+
+    private void showReceiverChoice() {
+        final String[] packages = {FREE_RECEIVER_PACKAGE, AIR_RECEIVER_PACKAGE};
+        String[] options = new String[packages.length];
+        for (int i = 0; i < packages.length; i++) {
+            String pkg = packages[i];
+            options[i] = receiverName(pkg) + (receiverLaunchIntent(pkg) != null ? " • instalado" : " • não instalado");
+        }
+        final int selected = FREE_RECEIVER_PACKAGE.equals(selectedReceiverPackage()) ? 0 : 1;
+        new AlertDialog.Builder(this).setTitle("Receptor AirPlay")
+                .setSingleChoiceItems(options, selected, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        String pkg = packages[which];
+                        if (receiverLaunchIntent(pkg) == null) {
+                            Toast.makeText(MainActivity.this, "Instale o receptor antes de selecioná-lo.", Toast.LENGTH_LONG).show();
+                            ((AlertDialog) d).getListView().setItemChecked(
+                                    FREE_RECEIVER_PACKAGE.equals(selectedReceiverPackage()) ? 0 : 1, true);
+                            return;
+                        }
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_AIR_RECEIVER, pkg).apply();
+                        receiverStatus = receiverName(pkg) + " selecionado";
+                        d.dismiss();
+                        if (receiverNetworkReady(apGeneration)) scheduleReceiverRestart(apGeneration);
+                        else Toast.makeText(MainActivity.this, "O receptor iniciará com o Wi-Fi Direct.", Toast.LENGTH_SHORT).show();
+                        if (dashboard != null) dashboard.invalidate();
+                    }
+                })
+                .setPositiveButton("ABRIR ATUAL", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { openSelectedReceiver(); }
+                })
+                .setNegativeButton("VOLTAR", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { showSpotifyIPhoneSyncDialog(); }
+                }).show();
     }
 
     // Android sends these commands to the current media-key consumer. Whether
@@ -1382,7 +1470,7 @@ public class MainActivity extends Activity implements LocationListener {
                 "\nSenha: " + (p2pKey.isEmpty() ? "Aguardando grupo" : p2pKey) + "\nEstado: " + apStatus + "\nAirPlay: " + receiverStatus +
                 "\n\nAtive com SYNC conectado. Aguarde e abra novamente esta janela para ver o nome e a senha reais. " +
                 "No iPhone, entre em Ajustes > Wi-Fi e conecte à rede indicada. Abra o receptor AirPlay no tablet. " +
-                "Não há internet própria nesta rede. O grupo desliga no estacionamento.")
+                "Receptor: " + receiverName(selectedReceiverPackage()) + ". O grupo desliga no estacionamento.")
             .setView(controls)
             .setPositiveButton(enabled ? "DESATIVAR" : "ATIVAR TESTE", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int which) {
@@ -1398,7 +1486,7 @@ public class MainActivity extends Activity implements LocationListener {
                 }
             })
             .setNeutralButton("RECEPTOR", new DialogInterface.OnClickListener() {
-                @Override public void onClick(DialogInterface d, int which) { openAirReceiver(); }
+                @Override public void onClick(DialogInterface d, int which) { showReceiverChoice(); }
             }).setNegativeButton("FECHAR", null).show();
     }
 
