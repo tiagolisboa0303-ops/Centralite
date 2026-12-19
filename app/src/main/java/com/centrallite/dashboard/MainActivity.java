@@ -121,9 +121,13 @@ public class MainActivity extends Activity implements LocationListener {
     private String p2pSsid = "", p2pKey = "";
     private boolean p2pStopping;
     private static final String AP_MODE = "airplay_direct_test";
-    private boolean apPending, apOwned;
-    private int apGeneration;
+    private static final String AIR_RECEIVER_PACKAGE = "com.softmedia.receiver.lite";
+    private static final int MAX_DIRECT_RETRIES = 3;
+    private boolean apPending, apOwned, apRetryScheduled, apRetryBlocked;
+    private int apRetryCount;
+    private volatile int apGeneration;
     private String apStatus = "Desativado";
+    private String receiverStatus = "Aguardando Wi-Fi Direct";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService rootPowerExecutor = Executors.newSingleThreadExecutor();
     private final Object rootShellLock = new Object();
@@ -695,6 +699,8 @@ public class MainActivity extends Activity implements LocationListener {
     private void startDriveSessionAfterSyncConnected() {
         if (driveSessionActive && !parkingMode) return;
         driveSessionActive = true;
+        apRetryCount = 0;
+        apRetryBlocked = false;
         syncLinkConnected = true;
         long now = SystemClock.uptimeMillis();
         lastStartupSequenceAt = now;
@@ -1031,6 +1037,8 @@ public class MainActivity extends Activity implements LocationListener {
             return;
         }
 
+        // A SYNC reconnection can arrive while the dashboard is already awake.
+        if (localApMode()) startLocalAp();
         // If the app was already awake waiting for SYNC, the greeting is released here.
         if (greetingWaitingForSync) {
             greetingWaitingForSync = false;
@@ -1102,12 +1110,13 @@ public class MainActivity extends Activity implements LocationListener {
     // The Android framework assigns the SSID and WPA passphrase.
     private void startLocalAp() {
         if (!localApMode() || !driveSessionActive || parkingMode || wifiManager == null ||
-                apPending || apOwned || p2pStopping) return;
+                apPending || apOwned || p2pStopping || apRetryScheduled || apRetryBlocked) return;
         if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) {
             failLocalAp("Wi-Fi Direct indisponível"); return;
         }
         apPending = true;
         apStatus = "Preparando Wi-Fi Direct";
+        receiverStatus = "Aguardando Wi-Fi Direct";
         p2pSsid = ""; p2pKey = "";
         final int generation = ++apGeneration;
         try {
@@ -1186,8 +1195,12 @@ public class MainActivity extends Activity implements LocationListener {
                         p2pKey = group.getPassphrase();
                         apPending = false;
                         apStatus = "Rede Wi-Fi Direct ativa";
-                        Toast.makeText(MainActivity.this, "Rede pronta. Abra Spotify para ver a senha.", Toast.LENGTH_LONG).show();
+                        apRetryCount = 0;
+                        apRetryBlocked = false;
+                        receiverStatus = "Aguardando inicialização do receptor";
+                        Toast.makeText(MainActivity.this, "Rede pronta. Iniciando AirPlay.", Toast.LENGTH_SHORT).show();
                         if (dashboard != null) dashboard.invalidate();
+                        scheduleReceiverRestart(generation);
                     } else if (attempt >= 24) {
                         failLocalAp("Grupo sem nome ou senha");
                     } else {
@@ -1220,10 +1233,12 @@ public class MainActivity extends Activity implements LocationListener {
     private void stopLocalAp() {
         ++apGeneration;
         apPending = false;
+        apRetryScheduled = false;
         if (apOwned) removeDirectGroup();
         apOwned = false;
         p2pSsid = ""; p2pKey = "";
         apStatus = "Rede desligada";
+        receiverStatus = "Aguardando Wi-Fi Direct";
     }
 
     private void restoreNormalWifi() {
@@ -1236,23 +1251,144 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void failLocalAp(String reason) {
         stopLocalAp();
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(AP_MODE, false).apply();
         apStatus = reason;
-        Toast.makeText(this, reason + ". Tentando restaurar Wi-Fi.", Toast.LENGTH_LONG).show();
-        restoreNormalWifi();
+        // Keep the driver's chosen mode saved; a transient firmware error should
+        // not silently disable AirPlay for future ignition cycles.
+        if (localApMode() && driveSessionActive && !parkingMode) {
+            if (apRetryCount < MAX_DIRECT_RETRIES) {
+                apRetryCount++;
+                apRetryScheduled = true;
+                final int retryGeneration = apGeneration;
+                apStatus = reason + " • nova tentativa " + apRetryCount + "/" + MAX_DIRECT_RETRIES;
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() { retryDirectWhenReady(retryGeneration, 0); }
+                }, 4000);
+            } else {
+                apRetryBlocked = true;
+                apStatus = reason + " • tente desativar e ativar novamente";
+                Toast.makeText(this, apStatus, Toast.LENGTH_LONG).show();
+            }
+        }
+        if (dashboard != null) dashboard.invalidate();
+    }
+
+    private void retryDirectWhenReady(final int generation, final int waitCount) {
+        if (generation != apGeneration || !apRetryScheduled || !localApMode() ||
+                parkingMode || !driveSessionActive) return;
+        if (p2pStopping) {
+            if (waitCount >= 20) {
+                apRetryScheduled = false;
+                apRetryBlocked = true;
+                apStatus = "Wi-Fi Direct ocupado • tente novamente";
+                return;
+            }
+            handler.postDelayed(new Runnable() {
+                @Override public void run() { retryDirectWhenReady(generation, waitCount + 1); }
+            }, 500);
+            return;
+        }
+        apRetryScheduled = false;
+        startLocalAp();
+    }
+
+    private boolean receiverNetworkReady(int generation) {
+        return generation == apGeneration && apOwned && !apPending && localApMode() &&
+                driveSessionActive && !parkingMode;
+    }
+
+    // AirReceiver may bind to the old interface before Wi-Fi Direct has finished
+    // creating the new network. Restart only the dedicated receiver once per
+    // successful group creation, never on every Activity resume.
+    private void scheduleReceiverRestart(final int generation) {
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!receiverNetworkReady(generation)) return;
+                final Intent launch = getPackageManager().getLaunchIntentForPackage(AIR_RECEIVER_PACKAGE);
+                if (launch == null) {
+                    receiverStatus = "AirReceiverLite não encontrado";
+                    Toast.makeText(MainActivity.this, receiverStatus, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                receiverStatus = "Reiniciando receptor AirPlay";
+                try {
+                    rootPowerExecutor.execute(new Runnable() {
+                        @Override public void run() {
+                            if (generation != apGeneration) return;
+                            RootCommandResult result = runRootCommand("am force-stop " + AIR_RECEIVER_PACKAGE);
+                            final boolean stopped = result.success;
+                            handler.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    if (!receiverNetworkReady(generation)) return;
+                                    try {
+                                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        startActivity(launch);
+                                        receiverStatus = stopped ? "Receptor reiniciado • aguardando iPhone" :
+                                                "Receptor aberto • reinício não confirmado";
+                                    } catch (Exception e) {
+                                        receiverStatus = "Abra o AirReceiverLite manualmente";
+                                        Toast.makeText(MainActivity.this, receiverStatus, Toast.LENGTH_LONG).show();
+                                    }
+                                    if (dashboard != null) dashboard.invalidate();
+                                }
+                            }, 800);
+                        }
+                    });
+                } catch (Exception e) {
+                    receiverStatus = "Abra o AirReceiverLite manualmente";
+                }
+            }
+        }, 2500);
+    }
+
+    private void openAirReceiver() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(AIR_RECEIVER_PACKAGE);
+            if (launch != null) {
+                startActivity(launch);
+                return;
+            }
+        } catch (Exception ignored) { }
+        Toast.makeText(this, "Abra ou instale o AirReceiverLite em Aplicativos.", Toast.LENGTH_LONG).show();
+    }
+
+    // Android sends these commands to the current media-key consumer. Whether
+    // AirReceiver forwards them to the iPhone must be verified on the tablet.
+    private LinearLayout makePlaybackControls() {
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER);
+        String[] labels = {"◀◀\nAnterior", "▶\nPlay", "❚❚\nPause", "▶▶\nPróxima"};
+        int[] keys = {KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_PLAY,
+                KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_NEXT};
+        for (int i = 0; i < keys.length; i++) {
+            final int key = keys[i];
+            TextView button = makeMediaControl(labels[i]);
+            button.setTextSize(14);
+            button.setContentDescription(labels[i].substring(labels[i].indexOf('\n') + 1));
+            button.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { dispatchMediaKey(key); }
+            });
+            controls.addView(button);
+        }
+        return controls;
     }
 
     private void showSpotifyIPhoneSyncDialog() {
         final boolean enabled = localApMode();
-        new AlertDialog.Builder(this).setTitle("Música • Wi-Fi Direct experimental")
+        LinearLayout controls = makePlaybackControls();
+        controls.setPadding(dp(12), dp(4), dp(12), dp(8));
+        new AlertDialog.Builder(this).setTitle("Spotify • AirPlay")
             .setMessage("Rede: " + (p2pSsid.isEmpty() ? "Aguardando grupo DIRECT-" : p2pSsid) +
-                "\nSenha: " + (p2pKey.isEmpty() ? "Aguardando grupo" : p2pKey) + "\nEstado: " + apStatus +
+                "\nSenha: " + (p2pKey.isEmpty() ? "Aguardando grupo" : p2pKey) + "\nEstado: " + apStatus + "\nAirPlay: " + receiverStatus +
                 "\n\nAtive com SYNC conectado. Aguarde e abra novamente esta janela para ver o nome e a senha reais. " +
                 "No iPhone, entre em Ajustes > Wi-Fi e conecte à rede indicada. Abra o receptor AirPlay no tablet. " +
                 "Não há internet própria nesta rede. O grupo desliga no estacionamento.")
+            .setView(controls)
             .setPositiveButton(enabled ? "DESATIVAR" : "ATIVAR TESTE", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int which) {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(AP_MODE, !enabled).apply();
+                    apRetryCount = 0;
+                    apRetryBlocked = false;
                     if (enabled) { stopLocalAp(); restoreNormalWifi(); }
                     else {
                         startLocalAp();
@@ -1261,10 +1397,8 @@ public class MainActivity extends Activity implements LocationListener {
                     if (dashboard != null) dashboard.invalidate();
                 }
             })
-            .setNeutralButton("APLICATIVOS", new DialogInterface.OnClickListener() {
-                @Override public void onClick(DialogInterface d, int which) {
-                    startActivity(new Intent(MainActivity.this, AppsActivity.class));
-                }
+            .setNeutralButton("RECEPTOR", new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface d, int which) { openAirReceiver(); }
             }).setNegativeButton("FECHAR", null).show();
     }
 
@@ -1423,7 +1557,7 @@ public class MainActivity extends Activity implements LocationListener {
         musicCard.addView(voiceButton, voiceBtnLp);
 
         musicTitleView = new TextView(this);
-        musicTitleView.setText("Música no Chrome");
+        musicTitleView.setText("Música");
         musicTitleView.setTextColor(Color.WHITE);
         musicTitleView.setTextSize(18);
         musicTitleView.setGravity(Gravity.CENTER);
@@ -1446,24 +1580,7 @@ public class MainActivity extends Activity implements LocationListener {
         sourceLp.bottomMargin = dp(70);
         musicCard.addView(musicSourceView, sourceLp);
 
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.HORIZONTAL);
-        controls.setGravity(Gravity.CENTER);
-        TextView prev = makeMediaControl("◀◀");
-        TextView play = makeMediaControl("▶ ❚❚");
-        TextView next = makeMediaControl("▶▶");
-        prev.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS); }
-        });
-        play.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE); }
-        });
-        next.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT); }
-        });
-        controls.addView(prev);
-        controls.addView(play);
-        controls.addView(next);
+        LinearLayout controls = makePlaybackControls();
         FrameLayout.LayoutParams controlsLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(52), Gravity.BOTTOM);
         controlsLp.bottomMargin = dp(8);
@@ -1494,6 +1611,7 @@ public class MainActivity extends Activity implements LocationListener {
     private void showMusicPanel() {
         musicPanelVisible = true;
         if (mapCard != null) mapCard.setVisibility(View.GONE);
+        if (musicTitleView != null) musicTitleView.setText(localApMode() ? "Spotify • iPhone" : "Música");
         if (musicCard != null) {
             musicCard.setVisibility(View.VISIBLE);
             musicCard.bringToFront();
@@ -1573,7 +1691,7 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private String currentWifiLabel() {
-        if (localApMode() && driveSessionActive && !parkingMode) return apPending ? "AirPlay iniciando" : apOwned ? "Wi-Fi Direct" : "AirPlay teste";
+        if (localApMode() && driveSessionActive && !parkingMode) return apPending || apRetryScheduled ? "AirPlay iniciando" : apOwned ? "Wi-Fi Direct" : "AirPlay indisponível";
         if (wifiManager == null) return "Buscar rede";
         try {
             if (!wifiManager.isWifiEnabled()) return "Wi-Fi desligado";
@@ -2741,7 +2859,7 @@ public class MainActivity extends Activity implements LocationListener {
             text.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL));
             text.setTextSize(h * 0.0175f);
             text.setColor(Color.rgb(190, 195, 202));
-            c.drawText(isSyncAudioConnected() ? "iPhone • SYNC" : "iPhone • Bluetooth", cx, r.top + r.height() * 0.91f, text);
+            c.drawText(localApMode() ? "iPhone • AirPlay" : isSyncAudioConnected() ? "iPhone • SYNC" : "iPhone • Bluetooth", cx, r.top + r.height() * 0.91f, text);
         }
 
         /** Quick microphone/voice-command tile. */
