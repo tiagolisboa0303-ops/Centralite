@@ -156,6 +156,8 @@ public class MainActivity extends Activity implements LocationListener {
     private boolean musicPanelVisible = true;
     private Bitmap lastArtwork;
     private boolean dashboardForeground;
+    // Only a user-requested screen mirror suppresses the startup return timer.
+    private boolean manualMirrorForeground;
     private static final String PREF_RETURN_DASHBOARD = "airplay_return_dashboard";
     private static final String[] LOCAL_MUSIC_PACKAGES = {
             "com.sec.android.app.music", "com.samsung.music", "com.android.music"
@@ -533,6 +535,8 @@ public class MainActivity extends Activity implements LocationListener {
     @Override
     protected void onResume() {
         super.onResume();
+        // Returning via Home ends the deliberate foreground handoff, not the AirPlay session.
+        manualMirrorForeground = false;
         enterImmersiveMode();
         ensureSavedWifiConnection();
         dashboardForeground = true;
@@ -1316,6 +1320,7 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private void stopLocalAp() {
+        manualMirrorForeground = false;
         ++apGeneration;
         apPending = false;
         apRetryScheduled = false;
@@ -1453,7 +1458,7 @@ public class MainActivity extends Activity implements LocationListener {
                                                 .getBoolean(PREF_RETURN_DASHBOARD, true)) {
                                             handler.postDelayed(new Runnable() {
                                                 @Override public void run() {
-                                                    if (!restartStillWanted(generation, ticket)) return;
+                                                    if (!restartStillWanted(generation, ticket) || manualMirrorForeground) return;
                                                     if (!getSharedPreferences(PREFS, MODE_PRIVATE)
                                                             .getBoolean(PREF_RETURN_DASHBOARD, true)) return;
                                                     try {
@@ -1511,6 +1516,48 @@ public class MainActivity extends Activity implements LocationListener {
             }
         } catch (Exception ignored) { }
         Toast.makeText(this, "Instale " + receiverName(pkg) + " primeiro.", Toast.LENGTH_LONG).show();
+    }
+
+    /**
+     * The iPhone must initiate AirPlay screen mirroring. Keep the already running
+     * receiver in the foreground so its video Surface is available. Never restart
+     * it or disconnect the current music/network just to enter this mode.
+     */
+    private void openMirrorReceiver() {
+        if (parkingMode) return;
+        if (!localApMode()) {
+            Toast.makeText(this, "Ative o AirPlay para espelhar o iPhone.", Toast.LENGTH_SHORT).show();
+            showSpotifyIPhoneSyncDialog();
+            return;
+        }
+        if (receiverStatus.startsWith("Reiniciando") ||
+                receiverStatus.equals("Aguardando inicialização do receptor")) {
+            Toast.makeText(this, "Aguarde o receptor iniciar e tente novamente.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String pkg = selectedReceiverPackage();
+        if (!FREE_RECEIVER_PACKAGE.equals(pkg)) {
+            Toast.makeText(this, "Selecione o iMirror para espelhamento.", Toast.LENGTH_LONG).show();
+            showReceiverChoice();
+            return;
+        }
+        try {
+            Intent launch = receiverLaunchIntent(pkg);
+            if (launch == null) {
+                Toast.makeText(this, "Instale o receptor iMirror validado.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            manualMirrorForeground = true;
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+            if (receiverNetworkReady(apGeneration)) receiverLaunchedPackage = pkg;
+            Toast.makeText(this,
+                    "No iPhone: Central de Controle > Espelhamento de Tela. Para voltar, use Home.",
+                    Toast.LENGTH_LONG).show();
+        } catch (Exception ignored) {
+            manualMirrorForeground = false;
+            Toast.makeText(this, "Não foi possível abrir o iMirror.", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void showReceiverChoice() {
@@ -1705,11 +1752,24 @@ public class MainActivity extends Activity implements LocationListener {
                 catch (Exception ignored) { }
             });
         }
-        MapSearchView destination = new MapSearchView(this);
+        // Retain the existing map and footer height. Two equally sized touch targets:
+        // Waze on the tablet, and optional foreground handoff to the AirPlay receiver.
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        MapActionView destination = new MapActionView(this, false);
         destination.setContentDescription("Buscar destino no Waze");
         destination.setOnClickListener(v -> launchNavigator());
         destination.setFocusable(true);
-        column.addView(destination,new LinearLayout.LayoutParams(-1,dp(43)));
+        actions.addView(destination, new LinearLayout.LayoutParams(0, -1, 1f));
+        View separator = new View(this);
+        separator.setBackgroundColor(0xff272f35);
+        actions.addView(separator, new LinearLayout.LayoutParams(dp(1), -1));
+        MapActionView mirror = new MapActionView(this, true);
+        mirror.setContentDescription("Espelhar iPhone via AirPlay");
+        mirror.setOnClickListener(v -> openMirrorReceiver());
+        mirror.setFocusable(true);
+        actions.addView(mirror, new LinearLayout.LayoutParams(0, -1, 1f));
+        column.addView(actions,new LinearLayout.LayoutParams(-1,dp(43)));
         root.addView(mapCard,new FrameLayout.LayoutParams(1,1));
     }
 
@@ -1724,26 +1784,48 @@ public class MainActivity extends Activity implements LocationListener {
         mapResumed = false;
     }
 
-    private class MapSearchView extends View {
+    private class MapActionView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-        MapSearchView(Context context) { super(context); setClickable(true); }
-        @Override protected void drawableStateChanged(){super.drawableStateChanged();invalidate();}
+        private final boolean mirror;
+        MapActionView(Context context, boolean mirror) {
+            super(context);
+            this.mirror = mirror;
+            setClickable(true);
+        }
+        @Override protected void drawableStateChanged(){ super.drawableStateChanged(); invalidate(); }
         @Override protected void onDraw(Canvas c) {
             float w=getWidth(),h=getHeight(); if(w<=0||h<=0)return;
             p.setStyle(Paint.Style.FILL);
-            p.setColor(isPressed()?0xff20292e:0xff101417); c.drawRect(0,0,w,h,p);
-            float pad=h*.20f, icon=h*.32f, cx=pad+icon, cy=h*.5f;
-            p.setColor(0xff172d36); c.drawRoundRect(new RectF(cx-icon,cy-icon,cx+icon,cy+icon),h*.13f,h*.13f,p);
-            p.setColor(PLAYER_BLUE); p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(Math.max(1.5f,h*.035f));
-            c.drawCircle(cx-h*.035f,cy-h*.045f,h*.115f,p);
-            c.drawLine(cx+h*.055f,cy+h*.05f,cx+h*.17f,cy+h*.16f,p);
+            p.setColor(isPressed() || isFocused()?0xff20292e:0xff101417);
+            c.drawRect(0,0,w,h,p);
+            float pad=Math.min(h*.18f,w*.06f), icon=Math.min(h*.31f,w*.13f);
+            float cx=pad+icon, cy=h*.5f;
+            p.setColor(0xff172d36);
+            c.drawRoundRect(new RectF(cx-icon,cy-icon,cx+icon,cy+icon),h*.13f,h*.13f,p);
+            p.setColor(PLAYER_BLUE); p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1.5f,h*.035f));
+            if (mirror) {
+                // Two offset screens depict screen mirroring rather than audio output.
+                float a=icon*.70f, b=icon*.48f;
+                c.drawRoundRect(new RectF(cx-a,cy-b,cx+a*.45f,cy+b*.65f),h*.045f,h*.045f,p);
+                c.drawRoundRect(new RectF(cx-a*.43f,cy-b*.64f,cx+a,cy+b),h*.045f,h*.045f,p);
+            } else {
+                c.drawCircle(cx-h*.035f,cy-h*.045f,h*.115f,p);
+                c.drawLine(cx+h*.055f,cy+h*.05f,cx+h*.17f,cy+h*.16f,p);
+            }
             p.setStyle(Paint.Style.FILL);
-            p.setTypeface(fusionBold);p.setTextSize(h*.35f);p.setColor(PLAYER_TEXT);
-            c.drawText("Buscar destino",cx+icon+pad*.9f,h*.45f,p);
-            p.setTypeface(fusionRegular);p.setTextSize(h*.23f);p.setColor(PLAYER_MUTED);
-            c.drawText("Waze",cx+icon+pad*.9f,h*.76f,p);
-            p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(Math.max(1.5f,h*.035f));p.setColor(PLAYER_BLUE);
-            Path arrow=new Path();arrow.moveTo(w-pad-h*.14f,h*.33f);arrow.lineTo(w-pad,h*.50f);arrow.lineTo(w-pad-h*.14f,h*.67f);c.drawPath(arrow,p);
+            float tx=cx+icon+pad*.75f, available=Math.max(1f,w-tx-pad-h*.18f);
+            String title = mirror ? "Espelhar iPhone" : "Buscar destino";
+            p.setTypeface(fusionBold); p.setTextSize(h*.32f); p.setColor(PLAYER_TEXT);
+            if(p.measureText(title)>available) p.setTextSize(p.getTextSize()*available/p.measureText(title));
+            c.drawText(title,tx,h*.46f,p);
+            String subtitle=mirror?"AirPlay":"Waze";
+            p.setTypeface(fusionRegular); p.setTextSize(h*.23f); p.setColor(PLAYER_MUTED);
+            if(p.measureText(subtitle)>available) p.setTextSize(p.getTextSize()*available/p.measureText(subtitle));
+            c.drawText(subtitle,tx,h*.76f,p);
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(Math.max(1.5f,h*.035f)); p.setColor(PLAYER_BLUE);
+            Path arrow=new Path(); arrow.moveTo(w-pad-h*.12f,h*.34f); arrow.lineTo(w-pad,h*.50f);
+            arrow.lineTo(w-pad-h*.12f,h*.66f); c.drawPath(arrow,p);
             p.setStyle(Paint.Style.FILL);
         }
     }
