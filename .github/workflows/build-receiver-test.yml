@@ -1,0 +1,71 @@
+name: Build Fusion AirPlay receiver test
+on:
+  push:
+    branches: [fusion-v7-receiver-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  receiver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android tools
+        run: |
+          set -eu
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$SDK" "platforms;android-34" "build-tools;34.0.0"
+          echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
+      - name: Fetch pinned legacy receiver and apktool
+        run: |
+          set -eu
+          mkdir -p receiver-work
+          cd receiver-work
+          curl -fL --retry 3 "https://raw.githubusercontent.com/inqstv/imirror-firetv-android5/cc402502ecdb1d7cc6546148cf2081dc095ba2b5/release/iMirror-android5-v16.apk" -o v16.apk
+          curl -fL --retry 3 "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar" -o apktool.jar
+          aapt dump badging v16.apk | head -n 12
+          aapt dump badging v16.apk > original-badging.txt
+          grep -F "package: name='dev.imirror.receiver'" original-badging.txt
+      - name: Validate and inject service hooks
+        run: |
+          set -eu
+          java -jar receiver-work/apktool.jar d -f -r receiver-work/v16.apk -o receiver-work/decoded
+          python3 receiver-patch/patch_service.py receiver-work/decoded
+      - name: Compile API 21 media bridge
+        run: |
+          set -eu
+          mkdir -p receiver-work/classes receiver-work/dex
+          javac -source 8 -target 8 -bootclasspath "$ANDROID_HOME/platforms/android-34/android.jar" -d receiver-work/classes receiver-patch/FusionMediaBridge.java
+          d8 --min-api 21 --lib "$ANDROID_HOME/platforms/android-34/android.jar" --output receiver-work/dex receiver-work/classes/patch/FusionMediaBridge.class
+      - name: Rebuild APK and append compiled media bridge
+        run: |
+          set -eu
+          java -jar receiver-work/apktool.jar b receiver-work/decoded -o receiver-work/unsigned.apk
+          python3 - <<'PY'
+          import re
+          import zipfile
+          with zipfile.ZipFile('receiver-work/unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:
+              nums = [int(m.group(1) or 1) for n in z.namelist() if (m := re.fullmatch(r'classes(\d*)\.dex', n))]
+              assert nums
+              z.write('receiver-work/dex/classes.dex', f'classes{max(nums)+1}.dex')
+          PY
+          zipalign -f 4 receiver-work/unsigned.apk receiver-work/aligned.apk
+      - name: Sign and verify test package
+        run: |
+          set -eu
+          keytool -genkeypair -keystore receiver-work/test.jks -storepass android -keypass android -alias fusion-test -dname "CN=Fusion AirPlay Test" -keyalg RSA -keysize 2048 -validity 3650
+          apksigner sign --ks receiver-work/test.jks --ks-pass pass:android --key-pass pass:android --ks-key-alias fusion-test --min-sdk-version 22 --v1-signing-enabled true --v2-signing-enabled true --out FusionAirPlay-Android5-v16-MediaBridge-Test.apk receiver-work/aligned.apk
+          apksigner verify --verbose --min-sdk-version 22 FusionAirPlay-Android5-v16-MediaBridge-Test.apk
+          aapt dump badging FusionAirPlay-Android5-v16-MediaBridge-Test.apk > receiver-work/new-badging.txt
+          grep -F "package: name='dev.imirror.receiver'" receiver-work/new-badging.txt
+          diff <(grep "^sdkVersion:" receiver-work/original-badging.txt) <(grep "^sdkVersion:" receiver-work/new-badging.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FusionAirPlay-Android5-MediaBridge-Test
+          path: FusionAirPlay-Android5-v16-MediaBridge-Test.apk
+          if-no-files-found: error
