@@ -12,7 +12,7 @@ Base preservada: `fusion-v3-airplay-livre`, commit a1dcc951fb2db859acdc649c3d16b
 - Linhas luminosas discretas na vinheta de entrada e, se o painel estiver em primeiro plano, na saída; mantém os ativos Ford/Fusion já presentes.
 
 ## Compilar
-GitHub → Actions → Build Central Lite APK → Run workflow → branch `fusion-v4-painel-triplo`. O nome do artefato permanece o legado do workflow; verifique a branch e o commit no run. O APK contém versionName 1.11.0-painel-triplo-test.
+O workflow agora compila automaticamente os pushes na branch de teste. Também pode executar GitHub → Actions → Build Central Lite APK → Run workflow → branch `fusion-v4-painel-triplo`. O artefato é `CentralFusion-v1.11.0-painel-triplo-SM-T280`; verifique a branch e o commit no run. O APK contém versionName 1.11.0-painel-triplo-test.
 
 ## Checklist do teste (carro estacionado)
 1. Não desinstale o iMirror nem altere o nome Pratik AirPlay ou a automação do iPhone (Wi-Fi Direct → 15 s → Pratik AirPlay → Reproduzir no iPhone).
