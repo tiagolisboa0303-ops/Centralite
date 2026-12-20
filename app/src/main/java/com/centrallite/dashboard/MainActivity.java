@@ -2220,7 +2220,7 @@ public class MainActivity extends Activity implements LocationListener {
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Rect src = new Rect();
         private final RectF dst = new RectF();
-        private final RectF[] buttons = new RectF[7];
+        private final RectF[] buttons = new RectF[8];
         private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
         private final SimpleDateFormat dateFmt = new SimpleDateFormat("EEEE, dd 'de' MMMM 'de' yyyy", new Locale("pt", "BR"));
         private Bitmap background;
@@ -2335,6 +2335,7 @@ public class MainActivity extends Activity implements LocationListener {
             drawSyncTile(c, w, h);
             drawChromeTile(c, w, h);
             drawCommandsTile(c, w, h);
+            drawMirrorTile(c, w, h);
         }
 
         private void drawDynamicClock(Canvas c, int w, int h) {
@@ -2412,9 +2413,24 @@ public class MainActivity extends Activity implements LocationListener {
                     {0.707f, 0.833f},
                     {0.842f, 0.978f}
             };
-            for (int i = 0; i < buttons.length; i++) {
+            for (int i = 0; i < xs.length; i++) {
                 buttons[i] = new RectF(w * xs[i][0], top, w * xs[i][1], bottom);
             }
+            buttons[7] = new RectF(w * 0.35f, h * 0.87f, w * 0.65f, h * 0.97f);
+        }
+
+        private void drawMirrorTile(Canvas c, int w, int h) {
+            RectF r = buttons[7];
+            paint.setColor(Color.rgb(25, 35, 48));
+            c.drawRoundRect(r, h * 0.018f, h * 0.018f, paint);
+            stroke.setColor(Color.rgb(100, 150, 205));
+            stroke.setStrokeWidth(Math.max(1f, h * 0.002f));
+            c.drawRoundRect(r, h * 0.018f, h * 0.018f, stroke);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+            text.setTextSize(h * 0.034f);
+            text.setColor(Color.WHITE);
+            c.drawText("Espelhar iPhone", r.centerX(), r.centerY() - (text.ascent() + text.descent()) / 2f, text);
         }
 
         private void drawInternetTile(Canvas c, int w, int h) {
@@ -2706,6 +2722,18 @@ public class MainActivity extends Activity implements LocationListener {
                     break;
                 case 6:
                     startActivity(new Intent(MainActivity.this, AppsActivity.class));
+                    break;
+                case 7:
+                    try {
+                        Intent mirror = getPackageManager().getLaunchIntentForPackage("dev.imirror.receiver");
+                        if (mirror == null) {
+                            Toast.makeText(MainActivity.this, "Instale o FusionAirPlay V16 primeiro.", Toast.LENGTH_LONG).show();
+                        } else {
+                            startActivity(mirror);
+                        }
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Não foi possível abrir o FusionAirPlay.", Toast.LENGTH_LONG).show();
+                    }
                     break;
             }
         }
