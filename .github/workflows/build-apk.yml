@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - fusion-v5-audio
+      - fusion-v6-final
 
 permissions:
   contents: read
@@ -61,6 +61,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CentralFusion-v1.12.0-audio-SM-T280
+          name: CentralFusion-v1.13.0-Fusion-SM-T280
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
