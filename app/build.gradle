@@ -15,13 +15,9 @@ android {
         applicationId "com.centrallite.dashboard"
         minSdk 21
         targetSdk 28
-        versionCode 32
-        versionName "1.11.0-painel-triplo-test"
+        versionCode 33
+        versionName "1.12.0-audio-test"
     }
 }
 
-
-dependencies {
-    implementation 'org.osmdroid:osmdroid-android:6.1.20'
-}
 

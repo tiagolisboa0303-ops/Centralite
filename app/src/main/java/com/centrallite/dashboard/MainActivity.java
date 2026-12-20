@@ -19,6 +19,17 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
+import android.graphics.Shader;
+import android.graphics.LinearGradient;
+import android.graphics.RadialGradient;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.content.res.ColorStateList;
+import android.util.TypedValue;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -90,12 +101,6 @@ import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import org.osmdroid.config.Configuration;
-import org.osmdroid.config.IConfigurationProvider;
-import org.osmdroid.tileprovider.tilesource.TileSourceFactory;
-import org.osmdroid.util.GeoPoint;
-import org.osmdroid.views.MapView;
-import org.osmdroid.views.overlay.Marker;
 
 public class MainActivity extends Activity implements LocationListener {
     private static final String WAZE_PACKAGE = "com.waze";
@@ -110,18 +115,24 @@ public class MainActivity extends Activity implements LocationListener {
     private DashboardView dashboard;
     private CarMotionView carMotion;
     private FordSplashView fordSplash;
-    private FrameLayout mapCard;
     private FrameLayout musicCard;
     private TextView musicTitleView;
     private TextView musicSourceView;
     private ImageView musicArtwork;
     private ProgressBar musicProgress;
     private TextView musicTime;
+    private TextView musicDuration;
+    private TextView musicEyebrow;
+    private TextView playerMenu;
+    private TransportButton[] playerControls;
+    private String lastArtworkKey = "";
+    private int playerState = PlaybackState.STATE_NONE;
+    private static final int PLAYER_BLUE = 0xff77c7ff;
+    private static final int PLAYER_TEXT = 0xfff2f5f8;
+    private static final int PLAYER_MUTED = 0xffa3afbd;
     private TextView musicAccess;
-    private TextView mapStatus;
     private boolean musicPanelVisible = true;
     private Bitmap lastArtwork;
-    private Boolean mapOnlineAllowed;
     private boolean dashboardForeground;
     private static final String PREF_RETURN_DASHBOARD = "airplay_return_dashboard";
     private static final String[] LOCAL_MUSIC_PACKAGES = {
@@ -131,14 +142,9 @@ public class MainActivity extends Activity implements LocationListener {
         @Override public void run() {
             if (!dashboardForeground || parkingMode) return;
             refreshPanels();
-            handler.postDelayed(this, 1500);
+            handler.postDelayed(this, 1000);
         }
     };
-    private MapView miniMap;
-    private Marker mapMarker;
-    private TextView speedBadge;
-    private boolean mapCentered = false;
-    private long lastGpsFixAt = 0L;
     private LocationManager locationManager;
     private BroadcastReceiver batteryReceiver;
     private BroadcastReceiver bluetoothReceiver;
@@ -252,15 +258,15 @@ public class MainActivity extends Activity implements LocationListener {
         root.addView(dashboard, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        carMotion = new CarMotionView(this);
-        root.addView(carMotion, new FrameLayout.LayoutParams(1, 1));
+        // Audio-only screen: do not decode the large car image or start its 12fps animation.
+        carMotion = null;
 
         fordSplash = new FordSplashView(this);
         root.addView(fordSplash, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
-        setupMiniMap();
+        // No map view is created on the audio screen; navigation remains in Apps.
         setupMusicPanel();
         positionOverlayViews();
         enterImmersiveMode();
@@ -349,10 +355,6 @@ public class MainActivity extends Activity implements LocationListener {
         try {
             locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this);
             dashboard.gpsStatus = "Procurando";
-            try {
-                Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                if (last != null) updateMiniMap(last);
-            } catch (Exception ignored) { }
         } catch (Exception e) {
             dashboard.gpsStatus = "Indisponível";
         }
@@ -485,13 +487,10 @@ public class MainActivity extends Activity implements LocationListener {
     @Override
     public void onLocationChanged(Location location) {
         if (location == null) return;
-        lastGpsFixAt = location.getElapsedRealtimeNanos() / 1000000L;
         float kmh = location.hasSpeed() ? location.getSpeed() * 3.6f : 0f;
         if (kmh < 1.5f) kmh = 0f;
         dashboard.speed = Math.round(kmh);
         dashboard.gpsStatus = "Conectado";
-        if (speedBadge != null) speedBadge.setText(dashboard.speed + " km/h");
-        updateMiniMap(location);
         dashboard.invalidate();
     }
 
@@ -504,7 +503,6 @@ public class MainActivity extends Activity implements LocationListener {
         super.onResume();
         enterImmersiveMode();
         ensureSavedWifiConnection();
-        if (miniMap != null && !parkingMode) miniMap.onResume();
         dashboardForeground = true;
         handler.removeCallbacks(panelRefresh);
         handler.post(panelRefresh);
@@ -532,7 +530,6 @@ public class MainActivity extends Activity implements LocationListener {
     protected void onPause() {
         dashboardForeground = false;
         handler.removeCallbacks(panelRefresh);
-        if (miniMap != null) miniMap.onPause();
         super.onPause();
     }
 
@@ -561,9 +558,6 @@ public class MainActivity extends Activity implements LocationListener {
         handler.removeCallbacksAndMessages(null);
         if (dashboard != null) dashboard.stopAnimations();
         if (carMotion != null) carMotion.stopAnimations();
-        if (miniMap != null) {
-            try { miniMap.onDetach(); } catch (Exception ignored) { }
-        }
         if (tts != null) {
             try { tts.stop(); tts.shutdown(); } catch (Exception ignored) { }
             tts = null;
@@ -630,14 +624,11 @@ public class MainActivity extends Activity implements LocationListener {
         try {
             if (locationManager != null) locationManager.removeUpdates(this);
         } catch (Exception ignored) { }
-        if (miniMap != null) {
-            try { miniMap.onPause(); } catch (Exception ignored) { }
-        }
         if (carMotion != null) carMotion.stopAnimations();
         if (dashboard != null) dashboard.stopAnimations();
 
         // Keep Bluetooth ON at idle: it is the low-power ignition sensor that lets the
-        // tablet notice Ford SYNC returning. Wi-Fi/GPS/map/rendering are stopped.
+        // tablet notice Ford SYNC returning. Wi-Fi/GPS/rendering are stopped.
         handler.removeCallbacks(syncAutoRetryRunnable);
         handler.removeCallbacks(syncDisconnectParkingRunnable);
         if (bluetoothAdapter != null) {
@@ -705,9 +696,6 @@ public class MainActivity extends Activity implements LocationListener {
 
         if (dashboard != null) dashboard.startAnimations();
         if (carMotion != null) carMotion.startAnimations();
-        if (miniMap != null) {
-            try { miniMap.onResume(); } catch (Exception ignored) { }
-        }
         requestLocationUpdates();
 
         ensureSavedWifiConnection();
@@ -1583,137 +1571,221 @@ public class MainActivity extends Activity implements LocationListener {
         }
     }
 
-    private GradientDrawable panelBackground() {
+    private GradientDrawable roundedColor(int color, float radius, int border) {
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.rgb(15, 25, 36));
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), Color.rgb(48, 82, 104));
+        bg.setColor(color);
+        bg.setCornerRadius(radius);
+        if (border != 0) bg.setStroke(Math.max(1, dp(1)), border);
         return bg;
     }
 
-    private void setupMiniMap() {
-        mapCard = new FrameLayout(this);
-        mapCard.setBackground(panelBackground());
-        mapCard.setPadding(dp(5), dp(5), dp(5), dp(5));
-        mapCard.setClipToOutline(true);
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        mapCard.addView(column, new FrameLayout.LayoutParams(-1, -1));
-
-        TextView destination = makePill("⌕  Buscar destino", 15);
-        destination.setOnClickListener(v -> launchNavigator());
-        column.addView(destination, new LinearLayout.LayoutParams(-1, dp(44)));
-
-        FrameLayout mapArea = new FrameLayout(this);
-        LinearLayout.LayoutParams areaLp = new LinearLayout.LayoutParams(-1, 0, 1f);
-        areaLp.topMargin = dp(5);
-        column.addView(mapArea, areaLp);
-
-        try {
-            Configuration.getInstance().load(getApplicationContext(),
-                    getSharedPreferences("central_map_config", MODE_PRIVATE));
-            Configuration.getInstance().setUserAgentValue("CentralFusion/1.11 (Android; navigation preview)");
-            // Use an app-private cache. This does not request broad file access.
-            File base = new File(getFilesDir(), "osmdroid");
-            File tiles = new File(base, "tiles");
-            tiles.mkdirs();
-            Configuration.getInstance().setOsmdroidBasePath(base);
-            Configuration.getInstance().setOsmdroidTileCache(tiles);
-            Configuration.getInstance().setTileFileSystemCacheMaxBytes(96L * 1024L * 1024L);
-            Configuration.getInstance().setTileFileSystemCacheTrimBytes(64L * 1024L * 1024L);
-            miniMap = new MapView(this);
-            miniMap.setTileSource(TileSourceFactory.MAPNIK);
-            miniMap.setMultiTouchControls(true);
-            miniMap.getController().setZoom(4.0);
-            // Overview until a real GPS fix arrives; not a simulated current position.
-            miniMap.getController().setCenter(new GeoPoint(-14.24, -51.93));
-            miniMap.setUseDataConnection(!apOwned);
-            mapOnlineAllowed = !apOwned;
-            mapArea.addView(miniMap, new FrameLayout.LayoutParams(-1, -1));
-        } catch (Exception ignored) {
-            miniMap = null;
-            TextView unavailable = panelText("Mapa indisponível", 16, true);
-            mapArea.addView(unavailable, new FrameLayout.LayoutParams(-1, -1));
-        }
-
-        TextView attribution = panelText("© OpenStreetMap contributors", 10, false);
-        attribution.setTextColor(Color.WHITE);
-        attribution.setBackgroundColor(Color.argb(210, 12, 20, 29));
-        FrameLayout.LayoutParams attributionLp = new FrameLayout.LayoutParams(-2, -2,
-                Gravity.BOTTOM | Gravity.RIGHT);
-        mapArea.addView(attribution, attributionLp);
-        attribution.setOnClickListener(v -> {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.openstreetmap.org/copyright"))); }
-            catch (Exception ignored) { }
-        });
-
-        mapStatus = panelText("GPS aguardando posição", 11, false);
-        mapStatus.setSingleLine(true);
-        mapStatus.setEllipsize(TextUtils.TruncateAt.END);
-        column.addView(mapStatus, new LinearLayout.LayoutParams(-1, dp(30)));
-        root.addView(mapCard, new FrameLayout.LayoutParams(1, 1));
-    }
-
-    private TextView panelText(String value, int size, boolean strong) {
-        TextView v = new TextView(this);
-        v.setText(value);
-        v.setTextSize(size);
-        v.setTextColor(strong ? Color.WHITE : Color.rgb(171, 203, 222));
-        v.setGravity(Gravity.CENTER);
-        v.setMaxLines(2);
-        v.setEllipsize(TextUtils.TruncateAt.END);
-        if (strong) v.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
-        return v;
+    private TextView playerText(String value, int color, String family, int maxLines) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextColor(color);
+        view.setTypeface(android.graphics.Typeface.create(family, android.graphics.Typeface.NORMAL));
+        view.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
+        view.setIncludeFontPadding(false);
+        view.setMaxLines(maxLines);
+        view.setEllipsize(TextUtils.TruncateAt.END);
+        return view;
     }
 
     private void setupMusicPanel() {
         musicCard = new FrameLayout(this);
-        musicCard.setBackground(panelBackground());
-        musicCard.setPadding(dp(5), dp(5), dp(5), dp(5));
-
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setGravity(Gravity.CENTER_HORIZONTAL);
-        musicCard.addView(column, new FrameLayout.LayoutParams(-1, -1));
-
-        TextView open = makePill("Spotify  •  AirPlay", 15);
-        open.setTextColor(Color.rgb(117, 219, 179));
-        open.setOnClickListener(v -> showSpotifyIPhoneSyncDialog());
-        column.addView(open, new LinearLayout.LayoutParams(-1, dp(40)));
+        musicCard.setClipChildren(false);
+        musicCard.setClipToPadding(false);
+        musicCard.setBackgroundColor(Color.TRANSPARENT);
 
         musicArtwork = new ImageView(this);
-        musicArtwork.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        musicArtwork.setImageResource(android.R.drawable.ic_media_play);
-        musicArtwork.setContentDescription("Capa da faixa, quando o receptor disponibilizar");
+        musicArtwork.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        musicArtwork.setBackground(roundedColor(0xff141e2b, dp(15), 0xff344354));
+        musicArtwork.setClipToOutline(true);
+        musicArtwork.setElevation(dp(8));
+        musicArtwork.setImageDrawable(new AlbumPlaceholder());
+        musicArtwork.setContentDescription("Capa da música. Toque para abrir o receptor AirPlay.");
         musicArtwork.setOnClickListener(v -> openSelectedReceiver());
-        column.addView(musicArtwork, new LinearLayout.LayoutParams(-1, 0, 1f));
+        musicArtwork.setFocusable(true);
+        musicCard.addView(musicArtwork, new FrameLayout.LayoutParams(1, 1));
 
-        musicTitleView = panelText("Aguardando reprodução", 17, true);
-        column.addView(musicTitleView, new LinearLayout.LayoutParams(-1, -2));
-        musicSourceView = panelText("iPhone via AirPlay", 12, false);
-        column.addView(musicSourceView, new LinearLayout.LayoutParams(-1, -2));
+        musicEyebrow = playerText("SPOTIFY  ·  AIRPLAY", PLAYER_BLUE, "sans-serif-medium", 1);
+        musicEyebrow.setLetterSpacing(.12f);
+        musicCard.addView(musicEyebrow, new FrameLayout.LayoutParams(1, 1));
+
+        musicTitleView = playerText("Aguardando reprodução", PLAYER_TEXT, "sans-serif-medium", 2);
+        musicTitleView.setLineSpacing(0, 1.04f);
+        musicTitleView.setGravity(Gravity.BOTTOM | Gravity.LEFT);
+        musicCard.addView(musicTitleView, new FrameLayout.LayoutParams(1, 1));
+
+        musicSourceView = playerText("iPhone via AirPlay", PLAYER_MUTED, "sans-serif", 2);
+        musicCard.addView(musicSourceView, new FrameLayout.LayoutParams(1, 1));
 
         musicProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         musicProgress.setMax(1000);
-        musicProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(79, 187, 230)));
-        musicProgress.setVisibility(View.GONE);
-        LinearLayout.LayoutParams progressLp = new LinearLayout.LayoutParams(-1, dp(8));
-        progressLp.setMargins(dp(5), dp(5), dp(5), 0);
-        column.addView(musicProgress, progressLp);
-        musicTime = panelText("", 10, false);
-        musicTime.setVisibility(View.GONE);
-        column.addView(musicTime, new LinearLayout.LayoutParams(-1, -2));
+        // A slim flat track with a rounded blue fill, independent of the legacy Android theme.
+        Drawable track = roundedColor(0xff303b48, dp(4), 0);
+        Drawable fill = new ClipDrawable(roundedColor(PLAYER_BLUE, dp(4), 0), Gravity.LEFT, ClipDrawable.HORIZONTAL);
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{track, fill});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        musicProgress.setProgressDrawable(layers);
+        musicProgress.setVisibility(View.INVISIBLE);
+        musicProgress.setContentDescription("Progresso da música");
+        musicCard.addView(musicProgress, new FrameLayout.LayoutParams(1, 1));
 
-        LinearLayout controls = makePlaybackControls();
-        column.addView(controls, new LinearLayout.LayoutParams(-1, dp(48)));
+        musicTime = playerText("", PLAYER_MUTED, "sans-serif-medium", 1);
+        musicDuration = playerText("", PLAYER_MUTED, "sans-serif-medium", 1);
+        musicDuration.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        musicTime.setVisibility(View.INVISIBLE);
+        musicDuration.setVisibility(View.INVISIBLE);
+        musicCard.addView(musicTime, new FrameLayout.LayoutParams(1, 1));
+        musicCard.addView(musicDuration, new FrameLayout.LayoutParams(1, 1));
 
-        musicAccess = panelText("Abrir receptor", 11, true);
+        final int[] keys = {KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_PLAY,
+                KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_NEXT};
+        final String[] descriptions = {"Música anterior", "Reproduzir", "Pausar", "Próxima música"};
+        playerControls = new TransportButton[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            final int key = keys[i];
+            TransportButton view = new TransportButton(key);
+            view.setContentDescription(descriptions[i]);
+            view.setOnClickListener(v -> {
+                dispatchMediaKey(key);
+                handler.postDelayed(() -> { if (dashboardForeground && !parkingMode) refreshPanels(); }, 300);
+            });
+            view.setFocusable(true);
+            playerControls[i] = view;
+            musicCard.addView(view, new FrameLayout.LayoutParams(1, 1));
+        }
+
+        musicAccess = playerText("Abrir receptor", PLAYER_BLUE, "sans-serif-medium", 1);
         musicAccess.setOnClickListener(v -> {
             if (localApMode() && !hasMediaAccess()) openMediaAccessSettings();
             else openSelectedReceiver();
         });
-        column.addView(musicAccess, new LinearLayout.LayoutParams(-1, dp(34)));
-        root.addView(musicCard, new FrameLayout.LayoutParams(1, 1));
+        musicAccess.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
+        musicAccess.setFocusable(true);
+        musicCard.addView(musicAccess, new FrameLayout.LayoutParams(1, 1));
+
+        playerMenu = playerText("Menu", PLAYER_TEXT, "sans-serif-medium", 1);
+        playerMenu.setGravity(Gravity.CENTER);
+        playerMenu.setContentDescription("Menu da Central Fusion");
+        playerMenu.setBackground(new RippleDrawable(ColorStateList.valueOf(0x3377c7ff),
+                roundedColor(0xff16212c, dp(10), 0xff334354), null));
+        playerMenu.setOnClickListener(v -> showPlayerMenu());
+        playerMenu.setFocusable(true);
+        musicCard.addView(playerMenu, new FrameLayout.LayoutParams(1, 1));
+
+        root.addView(musicCard, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void showPlayerMenu() {
+        String[] options = {"Spotify / AirPlay", "Abrir receptor AirPlay", "Acesso à mídia",
+                "Reconectar SYNC", "Redes Wi-Fi", "Bluetooth", "Comando de voz",
+                "Aplicativos", "Configurações do tablet"};
+        new AlertDialog.Builder(this).setTitle("Central Fusion")
+                .setItems(options, (dialog, which) -> {
+                    switch (which) {
+                        case 0: showSpotifyIPhoneSyncDialog(); break;
+                        case 1: openSelectedReceiver(); break;
+                        case 2: openMediaAccessSettings(); break;
+                        case 3: autoConnectSync(true); break;
+                        case 4: openWifiNetworks(); break;
+                        case 5: startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); break;
+                        case 6: startVoiceCommand(); break;
+                        case 7: startActivity(new Intent(MainActivity.this, AppsActivity.class)); break;
+                        case 8: startActivity(new Intent(Settings.ACTION_SETTINGS)); break;
+                    }
+                })
+                .setNegativeButton("Fechar", null).show();
+    }
+
+    /** Original, resolution-independent placeholder; never shows fabricated album art. */
+    private static final class AlbumPlaceholder extends Drawable {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        @Override public void draw(Canvas c) {
+            Rect bounds = getBounds();
+            float w = bounds.width(), h = bounds.height(), cx = bounds.exactCenterX(), cy = bounds.exactCenterY();
+            p.setShader(new LinearGradient(bounds.left, bounds.top, bounds.right, bounds.bottom,
+                    0xff263849, 0xff101923, Shader.TileMode.CLAMP));
+            c.drawRect(bounds, p);
+            p.setShader(null);
+            float size = Math.min(w, h);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(size * .004f);
+            p.setColor(0xff30465a);
+            c.drawCircle(cx, cy, size * .29f, p);
+            c.drawCircle(cx, cy, size * .36f, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xff77c7ff);
+            // Simple musical note on a subdued gradient.
+            c.drawRoundRect(new RectF(cx + size*.012f, cy-size*.15f, cx+size*.031f, cy+size*.09f),
+                    size*.008f, size*.008f, p);
+            c.drawOval(new RectF(cx-size*.09f, cy+size*.065f, cx+size*.031f, cy+size*.145f), p);
+            Path flag = new Path();
+            flag.moveTo(cx+size*.03f, cy-size*.15f);
+            flag.cubicTo(cx+size*.14f, cy-size*.12f, cx+size*.08f, cy-size*.04f, cx+size*.12f, cy-size*.02f);
+            flag.cubicTo(cx+size*.08f, cy-size*.06f, cx+size*.07f, cy-size*.075f, cx+size*.03f, cy-size*.084f);
+            flag.close();
+            c.drawPath(flag, p);
+        }
+        @Override public void setAlpha(int alpha) { p.setAlpha(alpha); invalidateSelf(); }
+        @Override public void setColorFilter(ColorFilter filter) { p.setColorFilter(filter); invalidateSelf(); }
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    /** Native click target with drawn geometric controls, independent of system glyph fonts. */
+    private final class TransportButton extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int key;
+        TransportButton(int key) {
+            super(MainActivity.this);
+            this.key = key;
+            setClickable(true);
+        }
+        @Override protected void drawableStateChanged() { super.drawableStateChanged(); invalidate(); }
+        @Override protected void onDraw(Canvas c) {
+            super.onDraw(c);
+            float w = getWidth(), h = getHeight(), cx = w*.5f, cy = h*.5f;
+            float r = Math.min(w,h)*.46f;
+            boolean isPlay = key == KeyEvent.KEYCODE_MEDIA_PLAY;
+            boolean isPause = key == KeyEvent.KEYCODE_MEDIA_PAUSE;
+            boolean actualPlaying = playerState == PlaybackState.STATE_PLAYING;
+            boolean actualPaused = playerState == PlaybackState.STATE_PAUSED || playerState == PlaybackState.STATE_STOPPED;
+            // Accent only a confirmed state; if state is missing neither control is marked active.
+            boolean primary = (isPause && actualPlaying) || (isPlay && actualPaused);
+            p.setColor(primary ? PLAYER_BLUE : (isPressed() || isFocused() ? 0xff30465b : 0xff1d2935));
+            c.drawCircle(cx, cy, r, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, r*.032f));
+            p.setColor(primary ? 0xffa7ddff : 0xff3c4b5d);
+            c.drawCircle(cx, cy, r, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(primary ? 0xff101a25 : PLAYER_TEXT);
+            float a = r*.36f;
+            if (isPlay) {
+                Path path = new Path();
+                path.moveTo(cx-a*.66f, cy-a);
+                path.lineTo(cx+a, cy);
+                path.lineTo(cx-a*.66f, cy+a);
+                path.close();
+                c.drawPath(path,p);
+            } else if (isPause) {
+                c.drawRoundRect(new RectF(cx-a*.78f, cy-a, cx-a*.18f,cy+a), a*.14f,a*.14f,p);
+                c.drawRoundRect(new RectF(cx+a*.18f, cy-a, cx+a*.78f,cy+a), a*.14f,a*.14f,p);
+            } else {
+                boolean next = key == KeyEvent.KEYCODE_MEDIA_NEXT;
+                float sign = next ? 1f : -1f;
+                Path path = new Path();
+                path.moveTo(cx-sign*a,cy-a);
+                path.lineTo(cx+sign*a*.58f,cy);
+                path.lineTo(cx-sign*a,cy+a);
+                path.close();
+                c.drawPath(path,p);
+                float bx = cx+sign*a*.9f;
+                c.drawRoundRect(new RectF(bx-a*.12f,cy-a,bx+a*.12f,cy+a),a*.1f,a*.1f,p);
+            }
+        }
     }
 
     private boolean hasMediaAccess() {
@@ -1760,22 +1832,14 @@ public class MainActivity extends Activity implements LocationListener {
         return String.format(Locale.getDefault(), "%d:%02d", seconds / 60L, seconds % 60L);
     }
 
-    private boolean recentGpsFix() {
-        return lastGpsFixAt > 0L && SystemClock.elapsedRealtime() - lastGpsFixAt < 15000L;
+    private void setTimelineVisible(boolean visible) {
+        int visibility = visible ? View.VISIBLE : View.INVISIBLE;
+        musicProgress.setVisibility(visibility);
+        musicTime.setVisibility(visibility);
+        musicDuration.setVisibility(visibility);
     }
 
     private void refreshPanels() {
-        if (miniMap != null) {
-            boolean online = !apOwned && !apPending;
-            if (mapOnlineAllowed == null || online != mapOnlineAllowed) {
-                miniMap.setUseDataConnection(online);
-                mapOnlineAllowed = online;
-                miniMap.invalidate();
-            }
-            if (mapStatus != null) mapStatus.setText(online ?
-                    (recentGpsFix() ? "GPS ativo • mapa rede/cache" : "Aguardando GPS") :
-                    (recentGpsFix() ? "GPS ativo • somente mapa em cache" : "AirPlay ativo • aguardando GPS"));
-        }
         if (musicTitleView == null) return;
         MediaController controller = findReceiverController();
         MediaMetadata metadata = null;
@@ -1783,36 +1847,58 @@ public class MainActivity extends Activity implements LocationListener {
         try {
             if (controller != null) { metadata = controller.getMetadata(); state = controller.getPlaybackState(); }
         } catch (Exception ignored) { }
+
+        int newState = state != null ? state.getState() : PlaybackState.STATE_NONE;
+        if (newState != playerState) {
+            playerState = newState;
+            if (playerControls != null) for (TransportButton button : playerControls) button.invalidate();
+        }
+
         Bitmap art = null;
+        String artKey = "";
+        boolean airplay = localApMode();
+        musicEyebrow.setText(airplay ? "SPOTIFY  ·  AIRPLAY" : "ÁUDIO DO TABLET");
         if (metadata != null) {
-            musicTitleView.setText(mediaText(metadata.getText(MediaMetadata.METADATA_KEY_TITLE), "Áudio do iPhone"));
-            musicSourceView.setText(mediaText(metadata.getText(MediaMetadata.METADATA_KEY_ARTIST), "AirPlay"));
+            String title = mediaText(metadata.getText(MediaMetadata.METADATA_KEY_TITLE),
+                    mediaText(metadata.getText(MediaMetadata.METADATA_KEY_DISPLAY_TITLE), "Áudio do iPhone"));
+            String artist = mediaText(metadata.getText(MediaMetadata.METADATA_KEY_ARTIST),
+                    mediaText(metadata.getText(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE), "AirPlay"));
+            musicTitleView.setText(title);
+            musicSourceView.setText(artist);
             art = metadata.getBitmap(MediaMetadata.METADATA_KEY_ART);
             if (art == null) art = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (art == null) art = metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            artKey = title + "\u001f" + artist + "\u001f" +
+                    mediaText(metadata.getText(MediaMetadata.METADATA_KEY_ALBUM), "");
             long duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION);
             if (duration > 0 && state != null && state.getPosition() >= 0) {
                 long position = state.getPosition();
-                if (state.getState() == PlaybackState.STATE_PLAYING) {
+                if (newState == PlaybackState.STATE_PLAYING && state.getLastPositionUpdateTime() > 0) {
                     position += (long)(Math.max(0L, SystemClock.elapsedRealtime() - state.getLastPositionUpdateTime()) * state.getPlaybackSpeed());
                 }
                 position = Math.min(duration, Math.max(0L, position));
                 musicProgress.setProgress((int)(1000.0 * position / duration));
-                musicTime.setText(mediaTime(position) + " / " + mediaTime(duration));
-                musicProgress.setVisibility(View.VISIBLE);
-                musicTime.setVisibility(View.VISIBLE);
-            } else { musicProgress.setVisibility(View.GONE); musicTime.setVisibility(View.GONE); }
+                musicTime.setText(mediaTime(position));
+                musicDuration.setText(mediaTime(duration));
+                setTimelineVisible(true);
+            } else { setTimelineVisible(false); }
         } else {
-            musicTitleView.setText(localApMode() ? "Spotify no iPhone" : "Áudio do tablet");
-            musicSourceView.setText(!localApMode() ? "AirPlay desativado" :
-                    (apOwned ? "Faixa exibida no receptor" : "Aguardando Wi-Fi Direct"));
-            musicProgress.setVisibility(View.GONE); musicTime.setVisibility(View.GONE);
+            musicTitleView.setText(airplay ? "Spotify no iPhone" : "Áudio do tablet");
+            musicSourceView.setText(!airplay ? "AirPlay desativado" :
+                    (apOwned ? "Aguardando informações da faixa" : "Aguardando Wi-Fi Direct"));
+            setTimelineVisible(false);
         }
-        if (art != lastArtwork) {
+        // Do not redraw the large image on every playback tick. Clear it for a new track or no metadata.
+        if (!artKey.equals(lastArtworkKey) || (art != null) != (lastArtwork != null)) {
+            lastArtworkKey = artKey;
             lastArtwork = art;
             if (art != null) musicArtwork.setImageBitmap(art);
-            else musicArtwork.setImageResource(android.R.drawable.ic_media_play);
+            else musicArtwork.setImageDrawable(new AlbumPlaceholder());
         }
-        musicAccess.setText(localApMode() && !hasMediaAccess() ? "Ativar acesso à mídia" : "Abrir receptor");
+        // No extra prompt when the validated receiver session is available.
+        boolean accessPrompt = airplay && !hasMediaAccess();
+        musicAccess.setText(accessPrompt ? "Ativar acesso à mídia  ›" : "Abrir receptor  ›");
+        musicAccess.setVisibility(airplay && (accessPrompt || metadata == null) ? View.VISIBLE : View.INVISIBLE);
     }
 
     private boolean dispatchReceiverControl(int keyCode) {
@@ -1853,7 +1939,6 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void showMusicPanel() {
         musicPanelVisible = true;
-        if (mapCard != null) mapCard.setVisibility(View.VISIBLE);
         if (musicCard != null) musicCard.setVisibility(View.VISIBLE);
         refreshPanels();
         if (fordSplash != null && fordSplash.getVisibility() == View.VISIBLE) fordSplash.bringToFront();
@@ -2187,48 +2272,59 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void placeDashboardCards() {
         int w = root.getWidth(), h = root.getHeight();
-        if (w <= 0 || h <= 0) return;
-        placeCard(mapCard, w, h, .014f, .135f, .414f, .690f);
-        placeCard(musicCard, w, h, .440f, .135f, .286f, .690f);
-        placeCard(carMotion, w, h, .750f, .292f, .225f, .250f);
-        mapCard.setVisibility(View.VISIBLE);
+        if (w <= 0 || h <= 0 || musicCard == null) return;
+        // Responsive, proportional layout on the SM-T280 and other landscape densities.
+        int left = Math.round(w * .055f);
+        int artSize = Math.min(Math.round(w * .355f), Math.round(h * .64f));
+        int artY = Math.round(h * .19f);
+        placePlayer(musicArtwork, left, artY, artSize, artSize);
+        int right = left + artSize + Math.round(w * .068f);
+        int column = w - right - left;
+
+        musicEyebrow.setTextSize(TypedValue.COMPLEX_UNIT_PX, h*.027f);
+        musicTitleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Math.min(h*.067f, column*.087f));
+        musicSourceView.setTextSize(TypedValue.COMPLEX_UNIT_PX, h*.037f);
+        musicTime.setTextSize(TypedValue.COMPLEX_UNIT_PX, h*.025f);
+        musicDuration.setTextSize(TypedValue.COMPLEX_UNIT_PX, h*.025f);
+        musicAccess.setTextSize(TypedValue.COMPLEX_UNIT_PX, h*.027f);
+        playerMenu.setTextSize(TypedValue.COMPLEX_UNIT_PX, h*.027f);
+
+        placePlayer(musicEyebrow, right, Math.round(h*.212f), column, Math.round(h*.046f));
+        placePlayer(musicTitleView, right, Math.round(h*.267f), column, Math.round(h*.159f));
+        placePlayer(musicSourceView, right, Math.round(h*.440f), column, Math.round(h*.090f));
+        placePlayer(musicProgress, right, Math.round(h*.564f), column, Math.max(3, Math.round(h*.010f)));
+        placePlayer(musicTime, right, Math.round(h*.591f), column/2, Math.round(h*.036f));
+        placePlayer(musicDuration, right+column/2, Math.round(h*.591f), column-column/2, Math.round(h*.036f));
+
+        int buttonSize = Math.min(Math.round(h*.145f), Math.round(column*.185f));
+        int gap = Math.max(dp(6), Math.round(column*.035f));
+        int controlsWidth = 4*buttonSize + 3*gap;
+        int cx = right+(column-controlsWidth)/2;
+        for (int i=0;i<playerControls.length;i++) {
+            placePlayer(playerControls[i], cx+i*(buttonSize+gap), Math.round(h*.666f), buttonSize, buttonSize);
+        }
+        placePlayer(musicAccess, right, Math.round(h*.850f), column, Math.round(h*.090f));
+        int menuWidth = Math.max(dp(64), Math.round(w*.091f));
+        placePlayer(playerMenu, w-left-menuWidth, Math.round(h*.045f), menuWidth,
+                Math.max(dp(38), Math.round(h*.080f)));
+
         musicCard.setVisibility(View.VISIBLE);
         if (fordSplash != null && fordSplash.getVisibility() == View.VISIBLE) fordSplash.bringToFront();
     }
 
-    private void placeCard(View view, int w, int h, float x, float y, float width, float height) {
+    private void placePlayer(View view, int x, int y, int width, int height) {
+        if (view == null) return;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
-        lp.leftMargin = Math.round(w * x);
-        lp.topMargin = Math.round(h * y);
-        lp.width = Math.round(w * width);
-        lp.height = Math.round(h * height);
+        lp.leftMargin = x;
+        lp.topMargin = y;
+        lp.width = Math.max(1, width);
+        lp.height = Math.max(1, height);
         view.setLayoutParams(lp);
     }
 
     private int dp(int value) {
         float density = getResources().getDisplayMetrics().density;
         return Math.max(1, Math.round(value * density));
-    }
-
-    private void updateMiniMap(Location location) {
-        if (location == null || miniMap == null) return;
-        try {
-            GeoPoint point = new GeoPoint(location.getLatitude(), location.getLongitude());
-            if (mapMarker == null) {
-                mapMarker = new Marker(miniMap);
-                mapMarker.setTitle("Posição atual");
-                mapMarker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER);
-                miniMap.getOverlays().add(mapMarker);
-            }
-            mapMarker.setPosition(point);
-            // Keep the map following the vehicle. Pinch/drag still works, and it recenters on the next GPS update.
-            miniMap.getController().setCenter(point);
-            if (!mapCentered) {
-                miniMap.getController().setZoom(16.5);
-                mapCentered = true;
-            }
-            miniMap.invalidate();
-        } catch (Exception ignored) { }
     }
 
     private void launchNavigator() {
@@ -2844,61 +2940,52 @@ public class MainActivity extends Activity implements LocationListener {
             super.onDraw(c);
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            c.drawColor(Color.rgb(8, 15, 23));
-            paint.setShader(new android.graphics.LinearGradient(0, 0, w, h,
-                    Color.rgb(13, 26, 39), Color.rgb(5, 10, 17), android.graphics.Shader.TileMode.CLAMP));
+            // Original automotive-inspired charcoal surface; calm, low-contrast ambient blue.
+            paint.setShader(new LinearGradient(0, 0, w, h,
+                    new int[]{0xff18232f, 0xff101821, 0xff0a1017},
+                    new float[]{0f, .48f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, paint);
+            paint.setShader(new RadialGradient(w*.215f, h*.53f, w*.49f,
+                    new int[]{0x29448ab9, 0x08314c66, 0x00000000},
+                    new float[]{0f, .65f, 1f}, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, paint);
             paint.setShader(null);
 
-            // Distinct compact horizontal dashboard. Native map/music views overlay the first two panels.
-            drawPanel(c, w * .738f, h * .135f, w * .986f, h * .825f, h);
+            float left = w*.055f;
+            // Fine separators and a restrained blue brand accent, not boxed dashboard tiles.
+            paint.setColor(0xff2b3846);
+            c.drawRect(left, h*.146f, w-left, h*.146f+Math.max(1f,h*.0017f), paint);
+            paint.setColor(PLAYER_BLUE);
+            c.drawRoundRect(new RectF(left, h*.064f, left+w*.004f, h*.116f), h*.004f,h*.004f,paint);
             text.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
             text.setTextAlign(Paint.Align.LEFT);
-            text.setTextSize(h * .043f);
-            text.setColor(Color.rgb(114, 202, 242));
-            c.drawText("CENTRAL FUSION", w * .022f, h * .083f, text);
+            text.setTextSize(h*.037f);
+            text.setColor(PLAYER_TEXT);
+            c.drawText("CENTRAL FUSION", left+w*.018f, h*.103f, text);
+
+            float menuW = Math.max(dp(64), w*.091f);
+            float timeX = w-left-menuW-w*.025f;
             text.setTextAlign(Paint.Align.RIGHT);
-            text.setTextSize(h * .041f);
-            text.setColor(Color.WHITE);
-            c.drawText(timeFmt.format(new Date()), w * .978f, h * .083f, text);
-            text.setTextAlign(Paint.Align.CENTER);
-            text.setTextSize(h * .027f);
-            text.setColor(Color.rgb(171, 203, 222));
-            c.drawText("SYNC  •  " + currentWifiLabel(), w * .59f, h * .082f, text);
+            text.setTextSize(h*.036f);
+            text.setColor(PLAYER_TEXT);
+            c.drawText(timeFmt.format(new Date()), timeX, h*.102f, text);
 
-            float cx = w * .862f;
-            text.setTextSize(h * .043f);
-            text.setColor(Color.rgb(114, 202, 242));
-            c.drawText("FUSION", cx, h * .205f, text);
-            text.setTextSize(h * .026f);
-            text.setColor(Color.rgb(171, 203, 222));
-            c.drawText("2.5  •  2014", cx, h * .248f, text);
+            float statusX = timeX-w*.100f;
+            text.setTextSize(h*.025f);
+            text.setColor(PLAYER_MUTED);
+            String status = syncLinkConnected ? "SYNC conectado" : "SYNC aguardando";
+            c.drawText(status,statusX,h*.099f,text);
+            paint.setColor(syncLinkConnected ? 0xff77c7ff : 0xff788592);
+            c.drawCircle(statusX-text.measureText(status)-h*.016f,h*.090f,h*.006f,paint);
 
-            text.setTypeface(android.graphics.Typeface.create("sans-serif-light", 0));
-            text.setTextSize(h * .081f);
-            text.setColor(Color.WHITE);
-            c.drawText(recentGpsFix() ? String.valueOf(speed) : "—", cx, h * .619f, text);
-            text.setTextSize(h * .026f);
-            text.setColor(Color.rgb(171, 203, 222));
-            c.drawText("km/h  •  GPS", cx, h * .655f, text);
-            text.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
-            text.setColor(syncLinkConnected ? Color.rgb(115, 218, 178) : Color.rgb(171, 203, 222));
-            text.setTextSize(h * .030f);
-            c.drawText(syncLinkConnected ? "SYNC conectado" : "SYNC aguardando", cx, h * .718f, text);
-            text.setColor(Color.rgb(171, 203, 222));
-            text.setTextSize(h * .026f);
-            c.drawText("Tablet " + battery + "%  •  " + (charging ? "Carga" : "Bateria"), cx, h * .772f, text);
-
-            prepareButtons(w, h);
-            String[] labels = {"Wi-Fi", "Destino", "SYNC", "Bluetooth", "Spotify", "Voz", "Apps"};
-            for (int i = 0; i < labels.length; i++) {
-                RectF b = buttons[i];
-                drawPanel(c, b.left, b.top, b.right, b.bottom, h);
-                text.setTextSize(h * .032f);
-                text.setTextAlign(Paint.Align.CENTER);
-                text.setColor(i == 4 && localApMode() ? Color.rgb(115, 218, 178) : Color.WHITE);
-                c.drawText(labels[i], b.centerX(), b.centerY() - (text.ascent() + text.descent()) * .5f, text);
-            }
+            // Footer shows actual network state without another row of actions.
+            text.setTextAlign(Paint.Align.LEFT);
+            text.setTextSize(h*.024f);
+            text.setColor(PLAYER_MUTED);
+            c.drawText(localApMode() ? (apOwned ? "Wi-Fi Direct ativo" : "AirPlay aguardando conexão") : currentWifiLabel(),
+                    left,h*.925f,text);
+            // No invisible legacy hit targets.
+            for (int i=0;i<buttons.length;i++) buttons[i] = null;
         }
 
         private void drawPanel(Canvas c, float left, float top, float right, float bottom, int h) {
