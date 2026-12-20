@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - fusion-v6-final
+      - fusion-v8-mirror-shortcut
 
 permissions:
   contents: read
@@ -58,10 +58,15 @@ jobs:
       - name: Build APK
         run: gradle --no-daemon :app:assembleDebug
 
+      - name: Verify APK
+        run: |
+          apksigner verify --verbose --min-sdk-version 21 app/build/outputs/apk/debug/app-debug.apk
+          aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -n 12
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CentralFusion-v1.13.0-Fusion-SM-T280
+          name: CentralFusion-v1.14.0-Mirror-SM-T280
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
