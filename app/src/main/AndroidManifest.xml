@@ -45,6 +45,16 @@
             </intent-filter>
         </receiver>
 
+        <service
+            android:name=".ReceiverSessionAccess"
+            android:label="Central Fusion — acesso à mídia"
+            android:exported="false"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <activity
             android:name=".AppsActivity"
             android:screenOrientation="landscape"
@@ -85,3 +95,4 @@
 
     </application>
 </manifest>
+
