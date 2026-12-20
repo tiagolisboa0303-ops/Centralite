@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - fusion-v4-painel-triplo
+      - fusion-v5-audio
 
 permissions:
   contents: read
@@ -61,6 +61,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CentralFusion-v1.11.0-painel-triplo-SM-T280
+          name: CentralFusion-v1.12.0-audio-SM-T280
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
