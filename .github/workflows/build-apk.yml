@@ -7,6 +7,7 @@ on:
       - main
       - fusion-v8-mirror-shortcut
       - fusion-v9-brightness
+      - fusion-v10-brightness-slider
 
 permissions:
   contents: read
@@ -67,7 +68,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CentralFusion-v1.15.0-GPS-Brilho-SM-T280
+          name: CentralFusion-v1.15.1-GPS-Brilho-SM-T280
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
