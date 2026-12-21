@@ -75,6 +75,7 @@ import android.widget.TextView;
 import android.widget.LinearLayout;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
+import android.widget.SeekBar;
 import android.widget.CheckBox;
 import android.text.TextUtils;
 import android.widget.Toast;
@@ -128,13 +129,12 @@ public class MainActivity extends Activity implements LocationListener {
     private FordSplashView fordSplash;
     private FrameLayout musicCard;
     private FrameLayout mapCard;
-    private TextView brightnessLevel;
-    private TextView brightnessMinus;
-    private TextView brightnessPlus;
+    private BrightnessSeekBar brightnessSlider;
+    private boolean brightnessDragging;
+    private boolean brightnessGestureChanged;
     private static final String PREF_SCREEN_BRIGHTNESS = "screen_brightness_percent";
     private static final int MIN_BRIGHTNESS = 5;
     private static final int MAX_BRIGHTNESS = 100;
-    private static final int BRIGHTNESS_STEP = 10;
     private int brightnessPercent = 50;
     private boolean brightnessChosen;
     private MapView miniMap;
@@ -310,6 +310,7 @@ public class MainActivity extends Activity implements LocationListener {
         setupMusicPanel();
         loadBrightnessPreference();
         setupMiniMap();
+        setupBrightnessSlider();
         applyDashboardBrightness();
         positionOverlayViews();
         enterImmersiveMode();
@@ -583,6 +584,11 @@ public class MainActivity extends Activity implements LocationListener {
 
     @Override
     protected void onPause() {
+        if (brightnessDragging && brightnessGestureChanged) {
+            brightnessDragging = false;
+            brightnessGestureChanged = false;
+            commitBrightnessSelection();
+        }
         dashboardForeground = false;
         handler.removeCallbacks(panelRefresh);
         if (ambientWave != null) ambientWave.stopAnimations();
@@ -1769,8 +1775,7 @@ public class MainActivity extends Activity implements LocationListener {
                 catch (Exception ignored) { }
             });
         }
-        // Keep the map; the footer combines navigation, optional mirroring and
-        // direct brightness controls with separate touch targets.
+        // The larger map actions remain exclusively for destination and mirroring.
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         MapActionView destination = new MapActionView(this, false);
@@ -1786,10 +1791,6 @@ public class MainActivity extends Activity implements LocationListener {
         mirror.setOnClickListener(v -> openMirrorReceiver());
         mirror.setFocusable(true);
         actions.addView(mirror, new LinearLayout.LayoutParams(0, -1, 1f));
-        View brightnessDivider = new View(this);
-        brightnessDivider.setBackgroundColor(0xff272f35);
-        actions.addView(brightnessDivider, new LinearLayout.LayoutParams(dp(1), -1));
-        actions.addView(createBrightnessControl(), new LinearLayout.LayoutParams(dp(132), -1));
         column.addView(actions,new LinearLayout.LayoutParams(-1,dp(44)));
         root.addView(mapCard,new FrameLayout.LayoutParams(1,1));
     }
@@ -1849,74 +1850,131 @@ public class MainActivity extends Activity implements LocationListener {
         }
     }
 
-    private void adjustBrightness(int delta) {
-        if (parkingMode) return;
-        if (!brightnessChosen) brightnessPercent = readSystemBrightnessPercent();
-        int next = clampBrightness(brightnessPercent + delta);
-        if (next == brightnessPercent && brightnessChosen) return;
-        brightnessPercent = next;
-        brightnessChosen = true;
+    private void commitBrightnessSelection() {
+        if (!brightnessChosen) return;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putInt(PREF_SCREEN_BRIGHTNESS, brightnessPercent).apply();
+        if (parkingMode) return;
         boolean global = applyDeviceBrightness();
-        applyDashboardBrightness();
-        refreshBrightnessControl();
         if (!global) {
             Toast.makeText(this, "Brilho ajustado apenas na Central. Verifique a permissão de alterar configurações do sistema.",
                     Toast.LENGTH_LONG).show();
         }
     }
 
-    private LinearLayout createBrightnessControl() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xff101417);
-
-        brightnessMinus = createBrightnessButton("−", "Diminuir brilho da tela", -BRIGHTNESS_STEP);
-        brightnessPlus = createBrightnessButton("+", "Aumentar brilho da tela", BRIGHTNESS_STEP);
-        brightnessLevel = new TextView(this);
-        brightnessLevel.setGravity(Gravity.CENTER);
-        brightnessLevel.setTypeface(fusionBold);
-        brightnessLevel.setTextColor(PLAYER_TEXT);
-        brightnessLevel.setTextSize(11);
-        brightnessLevel.setIncludeFontPadding(false);
-        brightnessLevel.setMaxLines(2);
-        bar.addView(brightnessMinus, new LinearLayout.LayoutParams(dp(44), -1));
-        bar.addView(brightnessLevel, new LinearLayout.LayoutParams(0, -1, 1f));
-        bar.addView(brightnessPlus, new LinearLayout.LayoutParams(dp(44), -1));
+    private void setupBrightnessSlider() {
+        brightnessSlider = new BrightnessSeekBar(this);
+        brightnessSlider.setMax(MAX_BRIGHTNESS - MIN_BRIGHTNESS);
+        brightnessSlider.setKeyProgressIncrement(5);
+        brightnessSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                brightnessDragging = true;
+                brightnessGestureChanged = false;
+            }
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser || parkingMode) return;
+                brightnessPercent = clampBrightness(MIN_BRIGHTNESS + progress);
+                brightnessChosen = true;
+                applyDashboardBrightness(); // Immediate preview during the gesture.
+                refreshBrightnessControl();
+                if (brightnessDragging) brightnessGestureChanged = true;
+                else commitBrightnessSelection(); // Keyboard/accessibility adjustments.
+            }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                boolean changed = brightnessGestureChanged;
+                brightnessDragging = false;
+                brightnessGestureChanged = false;
+                if (changed) commitBrightnessSelection();
+                refreshBrightnessControl();
+            }
+        });
         refreshBrightnessControl();
-        return bar;
-    }
-
-    private TextView createBrightnessButton(String label, String description, int delta) {
-        TextView button = new TextView(this);
-        button.setText(label);
-        button.setContentDescription(description);
-        button.setGravity(Gravity.CENTER);
-        button.setTypeface(fusionBold);
-        button.setTextColor(PLAYER_BLUE);
-        button.setTextSize(24);
-        button.setIncludeFontPadding(false);
-        button.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x4477c7ff),
-                roundedColor(0xff101417, dp(7), 0),
-                roundedColor(Color.WHITE, dp(7), 0)));
-        button.setFocusable(true);
-        button.setOnClickListener(v -> adjustBrightness(delta));
-        return button;
+        root.addView(brightnessSlider,new FrameLayout.LayoutParams(1,1));
     }
 
     private void refreshBrightnessControl() {
-        if (brightnessLevel == null) return;
-        brightnessLevel.setText("Brilho\n" + brightnessPercent + "%");
-        brightnessLevel.setContentDescription("Brilho da tela: " + brightnessPercent + " por cento");
-        boolean canDecrease = !parkingMode && brightnessPercent > MIN_BRIGHTNESS;
-        boolean canIncrease = !parkingMode && brightnessPercent < MAX_BRIGHTNESS;
-        brightnessMinus.setEnabled(canDecrease);
-        brightnessPlus.setEnabled(canIncrease);
-        brightnessMinus.setAlpha(canDecrease ? 1f : .35f);
-        brightnessPlus.setAlpha(canIncrease ? 1f : .35f);
+        if (brightnessSlider == null) return;
+        brightnessSlider.setProgress(brightnessPercent - MIN_BRIGHTNESS);
+        brightnessSlider.setContentDescription("Brilho da tela: " + brightnessPercent + " por cento");
+        brightnessSlider.setEnabled(!parkingMode);
+        brightnessSlider.setAlpha(parkingMode ? .45f : 1f);
+        brightnessSlider.invalidate();
+    }
+
+    /**
+     * Native Android SeekBar retains touch, keyboard and accessibility behavior.
+     * Draw a high-contrast, wide track and large thumb in the Fusion palette.
+     * The complete control, including the label, is a touch target.
+     */
+    private class BrightnessSeekBar extends SeekBar {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        BrightnessSeekBar(Context context) {
+            super(context);
+            setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+            setPadding(dp(15), 0, dp(15), 0);
+            setBackground(null);
+            setThumb(null);
+            setFocusable(true);
+            setContentDescription("Brilho da tela");
+        }
+
+        @Override protected synchronized void onDraw(Canvas c) {
+            float w=getWidth(), h=getHeight();
+            float x0=getPaddingLeft(), x1=w-getPaddingRight();
+            if(x1<=x0||h<=0)return;
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(null);
+            if (isFocused() || isPressed()) {
+                p.setColor(0xff15232a);
+                c.drawRoundRect(new RectF(0,0,w,h),dp(9),dp(9),p);
+            }
+            float labelY=h*.27f, sunY=h*.21f;
+            float labelSize=Math.min(dp(14),h*.24f);
+            float sunR=Math.min(dp(5),h*.085f);
+            float sunX=x0+sunR;
+            p.setColor(PLAYER_BLUE);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f,dp(1)));
+            c.drawCircle(sunX,sunY,sunR*.64f,p);
+            for(int i=0;i<8;i++){
+                double angle=i*Math.PI/4;
+                float dx=(float)Math.cos(angle),dy=(float)Math.sin(angle);
+                c.drawLine(sunX+dx*sunR,sunY+dy*sunR,
+                        sunX+dx*sunR*1.45f,sunY+dy*sunR*1.45f,p);
+            }
+            p.setStyle(Paint.Style.FILL);
+            p.setTypeface(fusionRegular);
+            p.setTextSize(labelSize);
+            p.setTextAlign(Paint.Align.LEFT);
+            p.setColor(PLAYER_MUTED);
+            c.drawText("Brilho",sunX+sunR*2.2f,labelY,p);
+            p.setTypeface(fusionBold);
+            p.setTextAlign(Paint.Align.RIGHT);
+            p.setColor(PLAYER_TEXT);
+            c.drawText((getProgress()+MIN_BRIGHTNESS)+"%",x1,labelY,p);
+            float cy=h*.65f;
+            float trackHalf=Math.min(dp(5),h*.095f);
+            float thumbR=Math.min(dp(12),h*.22f);
+            float fraction=getMax()==0?0f:getProgress()/(float)getMax();
+            float x=x0+(x1-x0)*fraction;
+            RectF track=new RectF(x0,cy-trackHalf,x1,cy+trackHalf);
+            p.setColor(0xff28343c);
+            c.drawRoundRect(track,trackHalf,trackHalf,p);
+            if(x>x0){
+                int save=c.save();
+                c.clipRect(x0,cy-trackHalf,x,cy+trackHalf);
+                p.setShader(new LinearGradient(x0,cy,x1,cy,0xff2184b4,0xff8adcf6,Shader.TileMode.CLAMP));
+                c.drawRoundRect(track,trackHalf,trackHalf,p);
+                p.setShader(null);
+                c.restoreToCount(save);
+            }
+            p.setColor(0xff0b1c24);
+            c.drawCircle(x,cy,thumbR+dp(2),p);
+            p.setColor(0xffe1f5ff);
+            c.drawCircle(x,cy,thumbR,p);
+            p.setColor(0xff9bd7ef);
+            c.drawCircle(x,cy,thumbR*.48f,p);
+        }
     }
 
     private void resumeMiniMap() {
@@ -1964,7 +2022,7 @@ public class MainActivity extends Activity implements LocationListener {
             String title = mirror ? "Espelhar iPhone" : "Buscar destino";
             String subtitle = mirror ? "AirPlay" : "Waze";
             p.setTypeface(fusionBold); p.setTextSize(h*.32f); p.setColor(PLAYER_TEXT);
-            // Compact labels on the SM-T280 leave the brightness buttons readable.
+            // Compact labels accommodate smaller display widths.
             if (p.measureText(title)>available) {
                 title=mirror?"Espelhar":"Destino";
                 subtitle=mirror?"iPhone":"Waze";
@@ -2756,6 +2814,14 @@ public class MainActivity extends Activity implements LocationListener {
         placePlayer(musicAccess,columnX,Math.round(h*.907f),column,Math.round(h*.048f));
         int menu=Math.round(h*.067f);
         placePlayer(playerMenu,w-left-menu,Math.round(h*.037f),menu,menu);
+        // Below the clock, on the vehicle card's unused right side. The whole
+        // slider is about 25% of the tablet width, rather than the old footer buttons.
+        int brightnessX = right+Math.round(w*.205f);
+        int brightnessRight = w-left-Math.round(w*.012f);
+        int brightnessTop = Math.round(h*.147f);
+        int brightnessHeight = Math.round(h*.105f);
+        if(brightnessSlider!=null)placePlayer(brightnessSlider,brightnessX,brightnessTop,
+                brightnessRight-brightnessX,brightnessHeight);
         if(carMotion!=null)placePlayer(carMotion,right+Math.round(w*.012f),Math.round(h*.254f),
                 rightW-Math.round(w*.024f),Math.round(h*.313f));
         if(ambientWave!=null)placePlayer(ambientWave,Math.round(w*.264f),Math.round(h*.025f),
@@ -3489,13 +3555,14 @@ public class MainActivity extends Activity implements LocationListener {
             c.drawRoundRect(new RectF(dotX,dotY-h*.010f,dotX+h*.0035f,dotY+h*.007f),h*.0018f,h*.0018f,paint);
             text.setTextAlign(Paint.Align.LEFT);text.setTypeface(fusionRegular);text.setTextSize(h*.025f);text.setColor(PLAYER_MUTED);
             c.drawText("Ford",right+w*.018f,h*.185f,text);
+            float vehicleDotX=right+w*.018f+text.measureText("Ford")+h*.024f;
             text.setTypeface(fusionBold);text.setTextSize(h*.060f);text.setColor(PLAYER_TEXT);
             c.drawText("Fusion",right+w*.018f,h*.240f,text);
             float modelW=text.measureText("Fusion ");
             text.setTypeface(fusionRegular);text.setTextSize(h*.029f);text.setColor(PLAYER_MUTED);
             c.drawText("2014",right+w*.018f+modelW,h*.239f,text);
             paint.setColor(syncLinkConnected?0xff50dda6:0xff75808a);
-            c.drawCircle(edge-w*.023f,h*.179f,h*.0065f,paint);
+            c.drawCircle(vehicleDotX,h*.177f,h*.0065f,paint);
             for(int i=0;i<buttons.length;i++)buttons[i]=null;
         }
 
