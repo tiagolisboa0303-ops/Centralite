@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - fusion-v8-mirror-shortcut
+      - fusion-v9-brightness
 
 permissions:
   contents: read
@@ -60,13 +61,13 @@ jobs:
 
       - name: Verify APK
         run: |
-          apksigner verify --verbose --min-sdk-version 21 app/build/outputs/apk/debug/app-debug.apk
+          apksigner verify --verbose --print-certs --min-sdk-version 21 app/build/outputs/apk/debug/app-debug.apk
           aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -n 12
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CentralFusion-v1.14.0-Mirror-SM-T280
+          name: CentralFusion-v1.15.0-GPS-Brilho-SM-T280
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
