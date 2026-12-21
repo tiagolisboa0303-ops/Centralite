@@ -195,6 +195,12 @@ public class MainActivity extends Activity implements LocationListener {
     private static final int MAX_DIRECT_RETRIES = 3;
     private boolean apPending, apOwned, apRetryScheduled, apRetryBlocked;
     private int apRetryCount;
+    private int directGroupMisses, receiverServiceMisses;
+    private int directProbeSerial, p2pRemoveTicket;
+    private boolean directManualProbePending;
+    private long lastDirectFailureAt, lastReceiverRestartAt;
+    private static final long DIRECT_RETRY_COOLDOWN_MS = 45000L;
+    private static final long RECEIVER_RETRY_COOLDOWN_MS = 30000L;
     private volatile int apGeneration;
     private String apStatus = "Desativado";
     private String receiverStatus = "Aguardando Wi-Fi Direct";
@@ -271,6 +277,7 @@ public class MainActivity extends Activity implements LocationListener {
                     } else {
                         dashboard.syncStatus = "Conectado";
                         dashboard.invalidate();
+                        monitorDirectNetwork();
                     }
                 } catch (Exception ignored) { }
             }
@@ -307,6 +314,7 @@ public class MainActivity extends Activity implements LocationListener {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+        initializeAirPlayDefaults();
         setupMusicPanel();
         loadBrightnessPreference();
         setupMiniMap();
@@ -552,6 +560,8 @@ public class MainActivity extends Activity implements LocationListener {
         enterImmersiveMode();
         ensureSavedWifiConnection();
         dashboardForeground = true;
+        // Re-check the actual group after returning from the receiver or settings.
+        monitorDirectNetwork();
         if (!parkingMode) {
             if (!brightnessChosen) brightnessPercent = readSystemBrightnessPercent();
             applyDashboardBrightness();
@@ -618,7 +628,18 @@ public class MainActivity extends Activity implements LocationListener {
         if (locationManager != null) {
             try { locationManager.removeUpdates(this); } catch (Exception ignored) { }
         }
-        stopLocalAp();
+        // If Android recreates the launcher while iMirror is foreground, do not
+        // destroy the live network or force-stop a working receiver. A new
+        // launcher instance will adopt the existing group. Normal ECO/finish
+        // still tears down the group and receiver using the established path.
+        if (manualMirrorForeground && driveSessionActive && syncLinkConnected &&
+                !parkingMode && !isFinishing()) {
+            ++apGeneration;
+            ++receiverRestartTicket;
+            ++directProbeSerial;
+        } else {
+            stopLocalAp();
+        }
         handler.removeCallbacksAndMessages(null);
         if (dashboard != null) dashboard.stopAnimations();
         if (carMotion != null) carMotion.stopAnimations();
@@ -1212,8 +1233,53 @@ public class MainActivity extends Activity implements LocationListener {
         }
     }
 
+    private void initializeAirPlayDefaults() {
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        // An APK signed by a new debug certificate can require reinstalling the
+        // launcher. Restore the previously validated Fusion configuration on a
+        // fresh install with iMirror already present, not an explicit OFF choice.
+        if (!prefs.contains(AP_MODE) && receiverLaunchIntent(FREE_RECEIVER_PACKAGE) != null) {
+            android.content.SharedPreferences.Editor edit = prefs.edit().putBoolean(AP_MODE, true);
+            if (!prefs.contains(PREF_AIR_RECEIVER)) edit.putString(PREF_AIR_RECEIVER, FREE_RECEIVER_PACKAGE);
+            edit.apply();
+        }
+    }
+
     private boolean localApMode() {
         return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(AP_MODE, false);
+    }
+
+    private boolean directShouldRun() {
+        return localApMode() && driveSessionActive && !parkingMode;
+    }
+
+    private boolean validDirectGroup(WifiP2pGroup group) {
+        return group != null && group.isGroupOwner() && !TextUtils.isEmpty(group.getNetworkName()) &&
+                group.getPassphrase() != null && group.getPassphrase().length() >= 8;
+    }
+
+    // Android 5.1 can inspect running services. New Android versions restrict
+    // this API, so unknown is NOT treated as a failed receiver.
+    private Boolean receiverServiceRunning(String pkg) {
+        if (android.os.Build.VERSION.SDK_INT >= 26) return null;
+        try {
+            android.app.ActivityManager manager = (android.app.ActivityManager)
+                    getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager == null) return null;
+            List<android.app.ActivityManager.RunningServiceInfo> services = manager.getRunningServices(256);
+            if (services == null || services.isEmpty()) return null;
+            for (android.app.ActivityManager.RunningServiceInfo service : services) {
+                if (service.service != null && pkg.equals(service.service.getPackageName()) &&
+                        (!FREE_RECEIVER_PACKAGE.equals(pkg) ||
+                                "dev.imirror.receiver.service.MirrorService".equals(service.service.getClassName()))) return true;
+            }
+            return false;
+        } catch (Exception ignored) { return null; }
+    }
+
+    private boolean receiverRestartBusy() {
+        return receiverStatus.startsWith("Reiniciando") ||
+                receiverStatus.equals("Aguardando inicialização do receptor");
     }
 
     // Wi-Fi Direct group owner uses public Android APIs available since API 14.
@@ -1225,6 +1291,8 @@ public class MainActivity extends Activity implements LocationListener {
             failLocalAp("Wi-Fi Direct indisponível"); return;
         }
         apPending = true;
+        directGroupMisses = 0;
+        receiverServiceMisses = 0;
         apStatus = "Preparando Wi-Fi Direct";
         receiverStatus = "Aguardando Wi-Fi Direct";
         p2pSsid = ""; p2pKey = "";
@@ -1233,7 +1301,12 @@ public class MainActivity extends Activity implements LocationListener {
             p2pManager = (WifiP2pManager) getSystemService(Context.WIFI_P2P_SERVICE);
             if (p2pManager == null) { failLocalAp("Serviço Wi-Fi Direct ausente"); return; }
             if (p2pChannel == null) {
-                p2pChannel = p2pManager.initialize(this, getMainLooper(), null);
+                p2pChannel = p2pManager.initialize(this, getMainLooper(), () -> {
+                    p2pChannel = null;
+                    p2pStopping = false;
+                    ++p2pRemoveTicket;
+                    if (directShouldRun()) failLocalAp("Canal Wi-Fi Direct desconectado");
+                });
             }
             if (p2pChannel == null) { failLocalAp("Canal Wi-Fi Direct indisponível"); return; }
             if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
@@ -1263,7 +1336,19 @@ public class MainActivity extends Activity implements LocationListener {
             p2pManager.requestGroupInfo(p2pChannel, new WifiP2pManager.GroupInfoListener() {
                 @Override public void onGroupInfoAvailable(WifiP2pGroup group) {
                     if (!directRequested(generation)) return;
-                    if (group != null) { failLocalAp("Já existe um grupo Wi-Fi Direct. Encerre-o nas configurações."); return; }
+                    if (group != null) {
+                        if (group.isGroupOwner()) {
+                            // A launcher restart or interrupted ECO can leave the
+                            // tablet's DIRECT group alive. Adopt it instead of
+                            // rejecting it forever or generating a new password.
+                            apOwned = true;
+                            if (validDirectGroup(group)) markDirectReady(generation, group, true);
+                            else readDirectGroup(generation, 0, true);
+                        } else {
+                            failLocalAp("Tablet conectado como cliente Wi-Fi Direct");
+                        }
+                        return;
+                    }
                     // Avoid the ordinary saved-network reconnect while creating the group.
                     try { wifiManager.disconnect(); } catch (Exception ignored) { }
                     createDirectGroup(generation);
@@ -1284,7 +1369,7 @@ public class MainActivity extends Activity implements LocationListener {
                         return;
                     }
                     apOwned = true;
-                    readDirectGroup(generation, 0);
+                    readDirectGroup(generation, 0, false);
                 }
                 @Override public void onFailure(int reason) {
                     if (directRequested(generation)) failLocalAp("Wi-Fi Direct recusado (" + reason + ")");
@@ -1293,29 +1378,19 @@ public class MainActivity extends Activity implements LocationListener {
         } catch (Exception e) { failLocalAp("Criação do grupo falhou"); }
     }
 
-    private void readDirectGroup(final int generation, final int attempt) {
+    private void readDirectGroup(final int generation, final int attempt, final boolean adopted) {
         if (!directRequested(generation)) return;
         try {
             p2pManager.requestGroupInfo(p2pChannel, new WifiP2pManager.GroupInfoListener() {
                 @Override public void onGroupInfoAvailable(WifiP2pGroup group) {
                     if (!directRequested(generation)) return;
-                    if (group != null && group.isGroupOwner() && group.getNetworkName() != null &&
-                            group.getPassphrase() != null && group.getPassphrase().length() >= 8) {
-                        p2pSsid = group.getNetworkName();
-                        p2pKey = group.getPassphrase();
-                        apPending = false;
-                        apStatus = "Rede Wi-Fi Direct ativa";
-                        apRetryCount = 0;
-                        apRetryBlocked = false;
-                        receiverStatus = "Aguardando inicialização do receptor";
-                        Toast.makeText(MainActivity.this, "Rede pronta. Iniciando AirPlay.", Toast.LENGTH_SHORT).show();
-                        if (dashboard != null) dashboard.invalidate();
-                        scheduleReceiverRestart(generation);
+                    if (validDirectGroup(group)) {
+                        markDirectReady(generation, group, adopted);
                     } else if (attempt >= 24) {
                         failLocalAp("Grupo sem nome ou senha");
                     } else {
                         handler.postDelayed(new Runnable() {
-                            @Override public void run() { readDirectGroup(generation, attempt + 1); }
+                            @Override public void run() { readDirectGroup(generation, attempt + 1, adopted); }
                         }, 500);
                     }
                 }
@@ -1323,26 +1398,180 @@ public class MainActivity extends Activity implements LocationListener {
         } catch (Exception e) { failLocalAp("Não foi possível ler o grupo"); }
     }
 
+    private void markDirectReady(int generation, WifiP2pGroup group, boolean adopted) {
+        if (!directRequested(generation) || !validDirectGroup(group)) return;
+        p2pSsid = group.getNetworkName();
+        p2pKey = group.getPassphrase();
+        rememberDirectNetworkName();
+        apOwned = true;
+        apPending = false;
+        apStatus = "Rede Wi-Fi Direct ativa";
+        apRetryCount = 0;
+        apRetryBlocked = false;
+        directGroupMisses = 0;
+        receiverServiceMisses = 0;
+        final String pkg = selectedReceiverPackage();
+        // Never restart the running receiver just because the launcher adopted
+        // an existing group; doing so would interrupt working AirPlay audio/video.
+        if (adopted && receiverLaunchIntent(pkg) != null &&
+                (!Boolean.FALSE.equals(receiverServiceRunning(pkg)) || findReceiverController() != null)) {
+            receiverLaunchedPackage = pkg;
+            receiverStatus = receiverName(pkg) + " • rede preservada";
+            lastReceiverRestartAt = SystemClock.elapsedRealtime();
+        } else {
+            receiverStatus = "Aguardando inicialização do receptor";
+            Toast.makeText(this, "Rede pronta. Iniciando AirPlay.", Toast.LENGTH_SHORT).show();
+            scheduleReceiverRestart(generation);
+        }
+        if (dashboard != null) dashboard.invalidate();
+    }
+
+    private void rememberDirectNetworkName() {
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String previous = prefs.getString("last_direct_network_name", "");
+        if (!p2pSsid.equals(previous)) {
+            prefs.edit().putString("last_direct_network_name", p2pSsid).apply();
+            if (!previous.isEmpty()) Toast.makeText(this,
+                    "O nome da rede DIRECT mudou. Verifique Wi-Fi e Atalhos no iPhone.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void finishDirectRemoval(int ticket) {
+        if (ticket != p2pRemoveTicket || !p2pStopping) return;
+        p2pStopping = false;
+        if (!parkingMode && !localApMode()) restoreNormalWifi();
+    }
+
     private void removeDirectGroup() {
         if (p2pManager == null || p2pChannel == null || p2pStopping) return;
         p2pStopping = true;
+        final int ticket = ++p2pRemoveTicket;
         try {
             p2pManager.removeGroup(p2pChannel, new WifiP2pManager.ActionListener() {
-                @Override public void onSuccess() {
-                    p2pStopping = false;
-                    if (!parkingMode && !localApMode()) restoreNormalWifi();
+                @Override public void onSuccess() { finishDirectRemoval(ticket); }
+                @Override public void onFailure(int reason) { finishDirectRemoval(ticket); }
+            });
+            // Some old firmware never delivers a callback when Wi-Fi is turned
+            // off for ECO. Release the software lock and re-query on next start.
+            handler.postDelayed(() -> finishDirectRemoval(ticket), 8000L);
+        } catch (Exception e) { finishDirectRemoval(ticket); }
+    }
+
+    // Called from the existing SYNC retry tick and after returning to the dashboard.
+    // No client-count check: an idle network waiting for the iPhone is healthy.
+    private void monitorDirectNetwork() {
+        if (!directShouldRun() || !syncLinkConnected || wifiManager == null) return;
+        if (apPending || apRetryScheduled || p2pStopping || directManualProbePending) return;
+        if (apRetryBlocked) {
+            if (SystemClock.elapsedRealtime() - lastDirectFailureAt < DIRECT_RETRY_COOLDOWN_MS) return;
+            apRetryBlocked = false;
+            apRetryCount = 0;
+        }
+        if (!apOwned) { startLocalAp(); return; }
+        probeDirectNetwork(false);
+    }
+
+    private void probeDirectNetwork(final boolean manual) {
+        if (!receiverNetworkReady(apGeneration)) {
+            if (manual) monitorDirectNetwork();
+            return;
+        }
+        final int generation = apGeneration;
+        if (wifiManager == null || !wifiManager.isWifiEnabled() || p2pManager == null || p2pChannel == null) {
+            failLocalAp("Rede DIRECT interrompida");
+            return;
+        }
+        final int serial = ++directProbeSerial;
+        if (manual) directManualProbePending = true;
+        try {
+            p2pManager.requestGroupInfo(p2pChannel, group -> {
+                if (serial != directProbeSerial) return;
+                if (manual) directManualProbePending = false;
+                if (!receiverNetworkReady(generation)) return;
+                if (!validDirectGroup(group)) {
+                    if (manual || ++directGroupMisses >= 2) {
+                        failLocalAp("Rede DIRECT interrompida • recuperando");
+                    }
+                    return;
                 }
-                @Override public void onFailure(int reason) {
-                    p2pStopping = false;
-                    if (!parkingMode && !localApMode()) restoreNormalWifi();
+                directGroupMisses = 0;
+                apStatus = "Rede Wi-Fi Direct ativa";
+                boolean changed = !p2pSsid.equals(group.getNetworkName()) ||
+                        !p2pKey.equals(group.getPassphrase());
+                p2pSsid = group.getNetworkName();
+                p2pKey = group.getPassphrase();
+                if (changed) rememberDirectNetworkName();
+                if (manual || changed) {
+                    // Explicit retry or a genuinely different group: refresh
+                    // only AirPlay, keeping the existing real SSID/password.
+                    if (!receiverRestartBusy()) scheduleReceiverRestart(generation);
+                    return;
+                }
+                // A repeated, positive report that the receiver service ended
+                // after mirroring can be repaired without touching the network.
+                // A paused track, no metadata, or no iPhone never triggers it.
+                if (dashboardForeground && !manualMirrorForeground &&
+                        !receiverRestartBusy() && hasMediaAccess() &&
+                        FREE_RECEIVER_PACKAGE.equals(selectedReceiverPackage()) &&
+                        receiverLaunchIntent(selectedReceiverPackage()) != null &&
+                        findReceiverController() == null &&
+                        SystemClock.elapsedRealtime()-lastReceiverRestartAt >= RECEIVER_RETRY_COOLDOWN_MS) {
+                    Boolean running = receiverServiceRunning(selectedReceiverPackage());
+                    if (Boolean.FALSE.equals(running)) {
+                        if (++receiverServiceMisses >= 2) scheduleReceiverRestart(generation);
+                    } else receiverServiceMisses = 0;
                 }
             });
-        } catch (Exception e) { p2pStopping = false; }
+            if (manual) handler.postDelayed(() -> {
+                if (generation == apGeneration && serial == directProbeSerial && directManualProbePending) {
+                    directManualProbePending = false;
+                    ++directProbeSerial;
+                    Toast.makeText(this, "Consulta Wi-Fi Direct demorou. Tente reconectar novamente.", Toast.LENGTH_SHORT).show();
+                }
+            }, 5000L);
+        } catch (Exception ignored) {
+            // Never destroy a healthy network simply because a query failed.
+            if (manual) {
+                directManualProbePending = false;
+                Toast.makeText(this, "Não foi possível consultar o Wi-Fi Direct. Tente novamente.", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void requestSpotifyRecovery() {
+        if (!localApMode()) getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(AP_MODE, true).apply();
+        apRetryBlocked = false;
+        apRetryCount = 0;
+        if (!driveSessionActive || parkingMode || !syncLinkConnected) {
+            Toast.makeText(this, "Spotify configurado. Aguardando a conexão com o SYNC.", Toast.LENGTH_LONG).show();
+            if (!parkingMode) autoConnectSync(false);
+            return;
+        }
+        if (apPending || p2pStopping || receiverRestartBusy() || directManualProbePending) {
+            Toast.makeText(this, "Aguarde a conexão iniciar.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (apOwned) {
+            // A deliberate action, not a periodic stream restart.
+            new AlertDialog.Builder(this).setTitle("Reconectar Spotify")
+                    .setMessage("Recuperar o Spotify? Se a rede DIRECT estiver ativa, apenas o receptor será reiniciado; se caiu, a rede será recuperada. Encerre o espelhamento antes.")
+                    .setPositiveButton("RECONECTAR", (d, which) -> probeDirectNetwork(true))
+                    .setNegativeButton("CANCELAR", null).show();
+        } else {
+            apRetryScheduled = false;
+            startLocalAp();
+            Toast.makeText(this, "Recuperando a rede Wi-Fi Direct.", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void stopLocalAp() {
         manualMirrorForeground = false;
         ++apGeneration;
+        ++directProbeSerial;
+        directManualProbePending = false;
+        directGroupMisses = 0;
+        receiverServiceMisses = 0;
         apPending = false;
         apRetryScheduled = false;
         if (apOwned) removeDirectGroup();
@@ -1363,6 +1592,7 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void failLocalAp(String reason) {
         stopLocalAp();
+        lastDirectFailureAt = SystemClock.elapsedRealtime();
         apStatus = reason;
         // Keep the driver's chosen mode saved; a transient firmware error should
         // not silently disable AirPlay for future ignition cycles.
@@ -1377,7 +1607,7 @@ public class MainActivity extends Activity implements LocationListener {
                 }, 4000);
             } else {
                 apRetryBlocked = true;
-                apStatus = reason + " • tente desativar e ativar novamente";
+                apStatus = reason + " • nova tentativa automática em breve";
                 Toast.makeText(this, apStatus, Toast.LENGTH_LONG).show();
             }
         }
@@ -1391,7 +1621,8 @@ public class MainActivity extends Activity implements LocationListener {
             if (waitCount >= 20) {
                 apRetryScheduled = false;
                 apRetryBlocked = true;
-                apStatus = "Wi-Fi Direct ocupado • tente novamente";
+                lastDirectFailureAt = SystemClock.elapsedRealtime();
+                apStatus = "Wi-Fi Direct ocupado • nova tentativa automática";
                 return;
             }
             handler.postDelayed(new Runnable() {
@@ -1434,6 +1665,10 @@ public class MainActivity extends Activity implements LocationListener {
 
     // Restart the chosen separate receiver only after a confirmed Wi-Fi Direct group.
     private void scheduleReceiverRestart(final int generation) {
+        if (!receiverNetworkReady(generation)) return;
+        receiverStatus = "Aguardando inicialização do receptor";
+        receiverServiceMisses = 0;
+        lastReceiverRestartAt = SystemClock.elapsedRealtime();
         final int ticket = ++receiverRestartTicket;
         final String pkg = selectedReceiverPackage();
         final String other = FREE_RECEIVER_PACKAGE.equals(pkg) ? AIR_RECEIVER_PACKAGE : FREE_RECEIVER_PACKAGE;
@@ -1551,8 +1786,12 @@ public class MainActivity extends Activity implements LocationListener {
             showSpotifyIPhoneSyncDialog();
             return;
         }
-        if (receiverStatus.startsWith("Reiniciando") ||
-                receiverStatus.equals("Aguardando inicialização do receptor")) {
+        if (!receiverNetworkReady(apGeneration)) {
+            requestSpotifyRecovery();
+            Toast.makeText(this, "Aguarde a rede DIRECT para espelhar.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (receiverRestartBusy()) {
             Toast.makeText(this, "Aguarde o receptor iniciar e tente novamente.", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -1657,7 +1896,8 @@ public class MainActivity extends Activity implements LocationListener {
                 "\nSenha: " + (p2pKey.isEmpty() ? "Aguardando grupo" : p2pKey) + "\nEstado: " + apStatus + "\nAirPlay: " + receiverStatus +
                 "\n\nAtive com SYNC conectado. Aguarde e abra novamente esta janela para ver o nome e a senha reais. " +
                 "No iPhone, entre em Ajustes > Wi-Fi e conecte à rede indicada. Abra o receptor AirPlay no tablet. " +
-                "Receptor: " + receiverName(selectedReceiverPackage()) + ". O grupo desliga no estacionamento.")
+                "Receptor: " + receiverName(selectedReceiverPackage()) + ". O grupo desliga no estacionamento. " +
+                "Se a rede mudar, atualize o Wi-Fi na automação do iPhone.")
             .setView(options)
             .setPositiveButton(enabled ? "DESATIVAR" : "ATIVAR AIRPLAY", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int which) {
@@ -2160,8 +2400,9 @@ public class MainActivity extends Activity implements LocationListener {
 
         musicAccess = playerText("Abrir receptor", PLAYER_BLUE, "sans-serif-medium", 1);
         musicAccess.setOnClickListener(v -> {
-            if (localApMode() && !hasMediaAccess()) openMediaAccessSettings();
-            else openSelectedReceiver();
+            if (!localApMode() || !apOwned || apRetryBlocked) requestSpotifyRecovery();
+            else if (!hasMediaAccess()) openMediaAccessSettings();
+            else requestSpotifyRecovery();
         });
         musicAccess.setGravity(Gravity.CENTER);
         musicAccess.setFocusable(true);
@@ -2182,7 +2423,7 @@ public class MainActivity extends Activity implements LocationListener {
     private void showPlayerMenu() {
         String[] options = {"Spotify / AirPlay", "Abrir receptor AirPlay", "Acesso à mídia",
                 "Reconectar SYNC", "Redes Wi-Fi", "Bluetooth", "Comando de voz",
-                "Aplicativos", "Configurações do tablet"};
+                "Aplicativos", "Configurações do tablet", "Reconectar Spotify"};
         new AlertDialog.Builder(this).setTitle("Central Fusion")
                 .setItems(options, (dialog, which) -> {
                     switch (which) {
@@ -2195,6 +2436,7 @@ public class MainActivity extends Activity implements LocationListener {
                         case 6: startVoiceCommand(); break;
                         case 7: startActivity(new Intent(MainActivity.this, AppsActivity.class)); break;
                         case 8: startActivity(new Intent(Settings.ACTION_SETTINGS)); break;
+                        case 9: requestSpotifyRecovery(); break;
                     }
                 })
                 .setNegativeButton("Fechar", null).show();
@@ -2394,7 +2636,9 @@ public class MainActivity extends Activity implements LocationListener {
         } else {
             musicTitleView.setText(airplay ? "Spotify no iPhone" : "Áudio do tablet");
             musicSourceView.setText(!airplay ? "AirPlay desativado" :
-                    (apOwned ? "Aguardando informações da faixa" : "Aguardando Wi-Fi Direct"));
+                    (apOwned ? (receiverRestartBusy() ? "Iniciando AirPlay" : "Aguardando iPhone")
+                            : (apPending || apRetryScheduled ? "Preparando Wi-Fi Direct" :
+                            (!driveSessionActive ? "Aguardando SYNC" : "Rede DIRECT indisponível"))));
             setTimelineVisible(false);
         }
         // Do not redraw the large image on every playback tick. Clear it for a new track or no metadata.
@@ -2405,9 +2649,10 @@ public class MainActivity extends Activity implements LocationListener {
             else musicArtwork.setImageDrawable(new AlbumPlaceholder());
         }
         // No extra prompt when the validated receiver session is available.
-        boolean accessPrompt = airplay && !hasMediaAccess();
-        musicAccess.setText(accessPrompt ? "Ativar acesso à mídia  ›" : "Abrir receptor  ›");
-        musicAccess.setVisibility(airplay && (accessPrompt || metadata == null) ? View.VISIBLE : View.INVISIBLE);
+        boolean accessPrompt = airplay && apOwned && !hasMediaAccess();
+        musicAccess.setText(!airplay ? "Ativar Spotify / AirPlay  ›" :
+                accessPrompt ? "Ativar acesso à mídia  ›" : "Reconectar Spotify  ›");
+        musicAccess.setVisibility(!airplay || accessPrompt || metadata == null ? View.VISIBLE : View.INVISIBLE);
     }
 
     private boolean dispatchReceiverControl(int keyCode) {
@@ -2484,7 +2729,10 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void ensureSavedWifiConnection() {
         if (wifiManager == null || parkingMode) return;
-        if (localApMode() && driveSessionActive) { startLocalAp(); return; }
+        if (localApMode()) {
+            if (driveSessionActive) startLocalAp();
+            return; // Do not race Direct creation with saved-network reconnects.
+        }
         if (apOwned || apPending || p2pStopping) return;
         try {
             if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
@@ -2494,7 +2742,7 @@ public class MainActivity extends Activity implements LocationListener {
         // We simply enable Wi-Fi, scan and ask the framework to reconnect to the best saved network.
         handler.postDelayed(new Runnable() {
             @Override public void run() {
-                if (parkingMode || apOwned || apPending || (localApMode() && driveSessionActive)) return;
+                if (parkingMode || apOwned || apPending || localApMode()) return;
                 try {
                     wifiManager.startScan();
                     wifiManager.reconnect();
@@ -2503,7 +2751,7 @@ public class MainActivity extends Activity implements LocationListener {
         }, 900);
         handler.postDelayed(new Runnable() {
             @Override public void run() {
-                if (parkingMode || apOwned || apPending || (localApMode() && driveSessionActive)) return;
+                if (parkingMode || apOwned || apPending || localApMode()) return;
                 try { wifiManager.reconnect(); } catch (Exception ignored) { }
                 if (dashboard != null) dashboard.invalidate();
             }
