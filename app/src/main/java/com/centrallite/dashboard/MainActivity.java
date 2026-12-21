@@ -128,6 +128,15 @@ public class MainActivity extends Activity implements LocationListener {
     private FordSplashView fordSplash;
     private FrameLayout musicCard;
     private FrameLayout mapCard;
+    private TextView brightnessLevel;
+    private TextView brightnessMinus;
+    private TextView brightnessPlus;
+    private static final String PREF_SCREEN_BRIGHTNESS = "screen_brightness_percent";
+    private static final int MIN_BRIGHTNESS = 5;
+    private static final int MAX_BRIGHTNESS = 100;
+    private static final int BRIGHTNESS_STEP = 10;
+    private int brightnessPercent = 50;
+    private boolean brightnessChosen;
     private MapView miniMap;
     private Marker mapMarker;
     private TextView mapStatus;
@@ -299,7 +308,9 @@ public class MainActivity extends Activity implements LocationListener {
 
         setContentView(root);
         setupMusicPanel();
+        loadBrightnessPreference();
         setupMiniMap();
+        applyDashboardBrightness();
         positionOverlayViews();
         enterImmersiveMode();
         initVoiceAssistant();
@@ -541,6 +552,9 @@ public class MainActivity extends Activity implements LocationListener {
         ensureSavedWifiConnection();
         dashboardForeground = true;
         if (!parkingMode) {
+            if (!brightnessChosen) brightnessPercent = readSystemBrightnessPercent();
+            applyDashboardBrightness();
+            refreshBrightnessControl();
             if (ambientWave != null) ambientWave.startAnimations();
             if (carMotion != null) carMotion.startAnimations();
             resumeMiniMap();
@@ -650,6 +664,7 @@ public class MainActivity extends Activity implements LocationListener {
     private void enterParkingMode() {
         if (parkingMode) return;
         parkingMode = true;
+        refreshBrightnessControl();
         handler.removeCallbacks(panelRefresh);
         stopLocalAp();
 
@@ -727,11 +742,11 @@ public class MainActivity extends Activity implements LocationListener {
         parkingMode = false;
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        try {
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
-            getWindow().setAttributes(lp);
-        } catch (Exception ignored) { }
+        // Keep the selected driving brightness; the parking override remains independent.
+        if (wasParking && brightnessChosen) applyDeviceBrightness();
+        if (!brightnessChosen) brightnessPercent = readSystemBrightnessPercent();
+        applyDashboardBrightness();
+        refreshBrightnessControl();
 
         if (!wasParking) return;
         if (dashboardForeground) {
@@ -1547,6 +1562,8 @@ public class MainActivity extends Activity implements LocationListener {
                 Toast.makeText(this, "Instale o receptor iMirror validado.", Toast.LENGTH_LONG).show();
                 return;
             }
+            // Reapply the saved manual setting for the receiver's separate window.
+            if (brightnessChosen) applyDeviceBrightness();
             manualMirrorForeground = true;
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(launch);
@@ -1752,8 +1769,8 @@ public class MainActivity extends Activity implements LocationListener {
                 catch (Exception ignored) { }
             });
         }
-        // Retain the existing map and footer height. Two equally sized touch targets:
-        // Waze on the tablet, and optional foreground handoff to the AirPlay receiver.
+        // Keep the map; the footer combines navigation, optional mirroring and
+        // direct brightness controls with separate touch targets.
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         MapActionView destination = new MapActionView(this, false);
@@ -1769,8 +1786,137 @@ public class MainActivity extends Activity implements LocationListener {
         mirror.setOnClickListener(v -> openMirrorReceiver());
         mirror.setFocusable(true);
         actions.addView(mirror, new LinearLayout.LayoutParams(0, -1, 1f));
-        column.addView(actions,new LinearLayout.LayoutParams(-1,dp(43)));
+        View brightnessDivider = new View(this);
+        brightnessDivider.setBackgroundColor(0xff272f35);
+        actions.addView(brightnessDivider, new LinearLayout.LayoutParams(dp(1), -1));
+        actions.addView(createBrightnessControl(), new LinearLayout.LayoutParams(dp(132), -1));
+        column.addView(actions,new LinearLayout.LayoutParams(-1,dp(44)));
         root.addView(mapCard,new FrameLayout.LayoutParams(1,1));
+    }
+
+    private int clampBrightness(int percent) {
+        return Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, percent));
+    }
+
+    private int readSystemBrightnessPercent() {
+        try {
+            int level = Settings.System.getInt(getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS, 128);
+            return clampBrightness(Math.round(level * 100f / 255f));
+        } catch (Exception ignored) {
+            return 50;
+        }
+    }
+
+    private void loadBrightnessPreference() {
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        brightnessChosen = prefs.contains(PREF_SCREEN_BRIGHTNESS);
+        brightnessPercent = brightnessChosen
+                ? clampBrightness(prefs.getInt(PREF_SCREEN_BRIGHTNESS, 50))
+                : readSystemBrightnessPercent();
+    }
+
+    private void applyDashboardBrightness() {
+        if (parkingMode) return; // Never replace the ECO dim/sleep override.
+        try {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = brightnessChosen
+                    ? brightnessPercent / 100f
+                    : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            getWindow().setAttributes(lp);
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Android 5.1 grants WRITE_SETTINGS at install time. On Android 6+ it
+     * requires special access. Use a local window override even if denied;
+     * the global adjustment is necessary for iMirror/Waze in the foreground.
+     */
+    private boolean applyDeviceBrightness() {
+        if (parkingMode) return false;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 23 &&
+                    !Settings.System.canWrite(this)) return false;
+            int level = Math.round(brightnessPercent * 255f / 100f);
+            boolean modeSet = Settings.System.putInt(getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+            boolean levelSet = Settings.System.putInt(getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS, level);
+            return modeSet && levelSet;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void adjustBrightness(int delta) {
+        if (parkingMode) return;
+        if (!brightnessChosen) brightnessPercent = readSystemBrightnessPercent();
+        int next = clampBrightness(brightnessPercent + delta);
+        if (next == brightnessPercent && brightnessChosen) return;
+        brightnessPercent = next;
+        brightnessChosen = true;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putInt(PREF_SCREEN_BRIGHTNESS, brightnessPercent).apply();
+        boolean global = applyDeviceBrightness();
+        applyDashboardBrightness();
+        refreshBrightnessControl();
+        if (!global) {
+            Toast.makeText(this, "Brilho ajustado apenas na Central. Verifique a permissão de alterar configurações do sistema.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private LinearLayout createBrightnessControl() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xff101417);
+
+        brightnessMinus = createBrightnessButton("−", "Diminuir brilho da tela", -BRIGHTNESS_STEP);
+        brightnessPlus = createBrightnessButton("+", "Aumentar brilho da tela", BRIGHTNESS_STEP);
+        brightnessLevel = new TextView(this);
+        brightnessLevel.setGravity(Gravity.CENTER);
+        brightnessLevel.setTypeface(fusionBold);
+        brightnessLevel.setTextColor(PLAYER_TEXT);
+        brightnessLevel.setTextSize(11);
+        brightnessLevel.setIncludeFontPadding(false);
+        brightnessLevel.setMaxLines(2);
+        bar.addView(brightnessMinus, new LinearLayout.LayoutParams(dp(44), -1));
+        bar.addView(brightnessLevel, new LinearLayout.LayoutParams(0, -1, 1f));
+        bar.addView(brightnessPlus, new LinearLayout.LayoutParams(dp(44), -1));
+        refreshBrightnessControl();
+        return bar;
+    }
+
+    private TextView createBrightnessButton(String label, String description, int delta) {
+        TextView button = new TextView(this);
+        button.setText(label);
+        button.setContentDescription(description);
+        button.setGravity(Gravity.CENTER);
+        button.setTypeface(fusionBold);
+        button.setTextColor(PLAYER_BLUE);
+        button.setTextSize(24);
+        button.setIncludeFontPadding(false);
+        button.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x4477c7ff),
+                roundedColor(0xff101417, dp(7), 0),
+                roundedColor(Color.WHITE, dp(7), 0)));
+        button.setFocusable(true);
+        button.setOnClickListener(v -> adjustBrightness(delta));
+        return button;
+    }
+
+    private void refreshBrightnessControl() {
+        if (brightnessLevel == null) return;
+        brightnessLevel.setText("Brilho\n" + brightnessPercent + "%");
+        brightnessLevel.setContentDescription("Brilho da tela: " + brightnessPercent + " por cento");
+        boolean canDecrease = !parkingMode && brightnessPercent > MIN_BRIGHTNESS;
+        boolean canIncrease = !parkingMode && brightnessPercent < MAX_BRIGHTNESS;
+        brightnessMinus.setEnabled(canDecrease);
+        brightnessPlus.setEnabled(canIncrease);
+        brightnessMinus.setAlpha(canDecrease ? 1f : .35f);
+        brightnessPlus.setAlpha(canIncrease ? 1f : .35f);
     }
 
     private void resumeMiniMap() {
@@ -1816,10 +1962,15 @@ public class MainActivity extends Activity implements LocationListener {
             p.setStyle(Paint.Style.FILL);
             float tx=cx+icon+pad*.75f, available=Math.max(1f,w-tx-pad-h*.18f);
             String title = mirror ? "Espelhar iPhone" : "Buscar destino";
+            String subtitle = mirror ? "AirPlay" : "Waze";
             p.setTypeface(fusionBold); p.setTextSize(h*.32f); p.setColor(PLAYER_TEXT);
+            // Compact labels on the SM-T280 leave the brightness buttons readable.
+            if (p.measureText(title)>available) {
+                title=mirror?"Espelhar":"Destino";
+                subtitle=mirror?"iPhone":"Waze";
+            }
             if(p.measureText(title)>available) p.setTextSize(p.getTextSize()*available/p.measureText(title));
             c.drawText(title,tx,h*.46f,p);
-            String subtitle=mirror?"AirPlay":"Waze";
             p.setTypeface(fusionRegular); p.setTextSize(h*.23f); p.setColor(PLAYER_MUTED);
             if(p.measureText(subtitle)>available) p.setTextSize(p.getTextSize()*available/p.measureText(subtitle));
             c.drawText(subtitle,tx,h*.76f,p);
