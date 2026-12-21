@@ -1,20 +1,30 @@
-# Central Fusion 1.15.1 — controle deslizante de brilho
+# Central Fusion 1.15.2 — recuperação Spotify / AirPlay
+Base: 1.15.1, com layout aprovado, espelhamento e barra de brilho. Receptor validado permanece iMirror Android5 v16 MediaBridge (sem alteração no APK do receptor).
 
-Base: 1.15.0 (fusion-v9-brightness); versão 1.13.0 foi validada no Galaxy Tab A SM-T280 com o receptor Android5 v16 MediaBridge. Não modificar o iMirror nem as automações do iPhone durante este teste.
+## Diagnóstico
+- O modo AirPlay era inicialmente OFF na instalação sem preferências. Ao reinstalar devido a divergência de assinatura, podia perder configuração, sem criar a rede DIRECT.
+- O código rejeitava qualquer grupo existente no Android, inclusive um grupo proprietário que poderia reutilizar. Isso podia prender novas tentativas.
+- apOwned era um estado local, sem verificação real regular; uma perda de grupo durante a sessão podia impedir a reconexão.
+- Não há logs físicos do tablet. Esses são defeitos identificáveis no código, não confirmação da causa física.
 
-## Novidades
-- Rodapé direito: destino (Waze) e espelhar iPhone. Barra deslizante de brilho no canto superior direito, abaixo do relógio.
-- Toque ou arraste na barra para ajustar de 5–100%. A tela responde durante o gesto; ao soltar, salva o valor e aplica o ajuste global. Antes do primeiro toque, o brilho atual do Android é respeitado.
-- A Central mantém o último ajuste escolhido em preferências; tenta aplicar também ao sistema (WRITE_SETTINGS) para GPS/iMirror. O primeiro ajuste coloca o brilho global no modo manual. Se o sistema negar, o ajuste local continua e um aviso informa a limitação.
-- ECO mantém o escurecimento temporário e o desligamento existentes, sem gravar o brilho de estacionamento como preferência. Ao retornar, restaura o ajuste de condução.
-- O atalho abre o receptor já instalado, sem reiniciá-lo. O iPhone inicia o espelhamento pela Central de Controle; Home retorna à Central.
+## Alterações
+- Instalação limpa com iMirror presente configura AirPlay automaticamente; opção explicitamente desativada permanece respeitada.
+- O grupo proprietário válido existente é adotado e mantém SSID/senha. A Central não interrompe um receptor que está em execução só porque voltou do espelhamento.
+- Monitor de Wi-Fi Direct ligado ao ciclo SYNC existente: reconsulta grupo real; recupera perda confirmada; três tentativas seguidas de intervalo de recuperação; não reinicia por ausência de cliente ou de música.
+- Se o grupo estiver ativo e o serviço iMirror comprovadamente ausente em duas consultas, sem sessão de mídia e com o painel em primeiro plano, tenta iniciar o receptor. Não reinicia durante espelhamento.
+- "Reconectar Spotify": reativa o modo, cria grupo ausente ou oferece reiniciar apenas o receptor (com confirmação) mantendo o grupo válido.
+- Em ECO, o caminho existente encerra a rede e o receptor. O monitor não liga a rede com carro estacionado.
+- Se Android recriar a Activity durante espelhamento com SYNC conectado, preserva o grupo vivo para adoção ao voltar.
+- Preservados: animações, barra deslizante 5–100%, brilho memorizado, controle de mídia restrito ao receptor, SYNC, GPS, integração de carga e ECO.
+- iOS controla a seleção de destino AirPlay. Se a rede DIRECT mudar por decisão do firmware, verifique a nova rede/senha e ajuste o gatilho de Wi-Fi do Atalhos. Não altere o destino Pratik AirPlay ou os 15 segundos já configurados se estiverem corretos.
 
-## Teste no carro parado
-1. Confirme a instalação da Central, acesso à mídia, iMirror v16 e preferência de AirPlay. Não remova o receptor. Se a assinatura do APK impedir a atualização, preserve as configurações antes de desinstalar qualquer app.
-2. Ligue o carro, confirme conexão SYNC, Wi-Fi Direct, iPhone e receptor. Confirme Spotify, capa, título, play/pause, próxima/anterior no tablet, volante e SYNC com uma única fonte de áudio.
-3. Arraste e toque em diferentes pontos da barra de brilho, confira mudança real e percentual. Confira a posição abaixo do relógio e a área de toque. Teste limites 5% e 100%, depois escolha um valor confortável.
-4. Abra Espelhar iPhone. Selecione o receptor na Central de Controle do iPhone. Confira brilho no Waze/GPS e retorno à Central via Home, sem reiniciar o receptor.
-5. Desligue o carro e aguarde ECO. Religue, confira brilho lembrado e reconexão. Desbloqueie o iPhone se necessário, como nos testes anteriores.
-6. Confirme mapa, animação do Fusion, linha luminosa e comandos de mídia. Teste a tela com o carro parado de dia e de noite.
+## Testes de aceitação no carro parado
+1. Antes de instalar, anote a rede DIRECT e a senha atual na opção Spotify / AirPlay e preserve ajustes. Não desinstale o receptor iMirror MediaBridge. Se a instalação da Central não puder ocorrer por assinatura, confirme antes de remover; uma reinstalação pode exigir conceder novamente acesso à mídia, launcher padrão e Magisk.
+2. Ligue o carro; aguarde SYNC, DIRECT, entrada automática do iPhone e início por Atalhos. Confira se SSID permanece o mesmo. Teste também conexão manual com a rede indicada na Central.
+3. Confira áudio somente do Spotify, título/capa e controles anterior, próximo, pause/play pelo tablet, volante e SYNC.
+4. Sem desligar Wi-Fi, abra Espelhar iPhone, inicie e encerre o espelhamento pela Central de Controle do iPhone. Use Home no tablet, confirme DIRECT permanece; selecione Pratik AirPlay se o iOS não restaurar automaticamente a saída. Confira Spotify e os comandos. Repita 3 vezes.
+5. Em caso de falha, use "Reconectar Spotify" na tela ou menu. Quando rede já ativa, confirme reiniciar apenas o receptor após parar espelhamento. Verifique SSID no diálogo.
+6. Escolha brilho, desligue o carro e aguarde ECO, confira rede desligada e tela em descanso. Religue e confirme brilho, DIRECT, automação e Spotify. Repita 3 vezes (iPhone bloqueado e desbloqueado).
+7. Se falhar, informe texto Estado / AirPlay do menu e se rede DIRECT aparece no iPhone. Não envie senha.
 
-A compilação e a assinatura serão verificadas pelo GitHub Actions. A validação do comportamento físico requer teste no tablet.
+Compilação/assinatura verificadas em CI; funcionamento físico e comportamento do iOS dependem do teste no tablet.
