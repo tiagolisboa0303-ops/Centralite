@@ -15,8 +15,8 @@ android {
         applicationId "com.centrallite.dashboard"
         minSdk 21
         targetSdk 28
-        versionCode 35
-        versionName "1.14.0-fusion-mirror"
+        versionCode 36
+        versionName "1.15.0-fusion-mirror-brightness"
     }
 }
 
